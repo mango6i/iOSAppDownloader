@@ -47,7 +47,8 @@ def _show_error(title, msg):
             pass
 
 try:
-    import PyQt6
+    from importlib import import_module
+    import_module("PyQt6")
 except Exception as _e:
     if getattr(sys, "frozen", False):
         _show_error(
@@ -65,19 +66,19 @@ except Exception as _e:
                     "当前缺少 PyQt6 依赖。\n\n"
                     "你运行的是源码文件，请先安装依赖：\npip install PyQt6\n\n"
                     "如果你想要无需安装的版本，请使用打包好的 "
-                    "iOSAppDownloader_v1.0.8.exe。\n\n原始错误：%s" % _e)
+                    "iOSAppDownloader_v1.0.9.exe。\n\n原始错误：%s" % _e)
     sys.exit(1)
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QLabel, QPushButton, QSystemTrayIcon, QMenu, QMessageBox,
-                             QScrollArea, QFrame, QGridLayout, QColorDialog,
-                             QProgressBar, QCheckBox, QDoubleSpinBox,
+                             QScrollArea, QFrame,
+                             QProgressBar,
                              QLineEdit, QDialog, QComboBox, QListWidget, QListWidgetItem,
                              QListView, QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
-                             QStackedWidget, QTabBar, QSizePolicy, QSpacerItem, QFileDialog)
-from PyQt6.QtGui import (QColor, QLinearGradient, QRadialGradient, QConicalGradient,
+                             QStackedWidget, QSizePolicy, QFileDialog)
+from PyQt6.QtGui import (QColor, QLinearGradient,
                          QBrush, QPainter, QPainterPath, QFont, QIcon, QPixmap,
-                         QAction, QPen, QImage, QDesktopServices)
+                         QPen, QDesktopServices)
 from PyQt6.QtCore import (Qt, QPoint, QPointF, QRect, QTimer, pyqtSignal, QObject, QThread,
                          QUrl, QSize, QStandardPaths, QLocale)
 
@@ -103,6 +104,7 @@ IPATOOL_PROCESS_LOCK = threading.Lock()
 _LOGIN_CHALLENGE_PROXY = None
 _LOGIN_CHALLENGE_PROXY_LOCK = threading.Lock()
 _ACTIVE_TOOL_WORKERS = set()
+_AUTH_REVISION = 0
 _DIAGNOSTIC_LOCK = threading.Lock()
 _DIAGNOSTIC_PATH = os.path.join(
     _LOCAL_DATA_ROOT, "iOSOldAppDownloader", "last_runtime_error.log")
@@ -114,7 +116,7 @@ _ICON_CACHE_BYTE_LIMIT = 16 * 1024 * 1024
 
 def _diagnostic(event, detail=""):
     try:
-        safe = re.sub(r"[\w.+-]+@[\w.-]+", "***", str(detail or ""))
+        safe = re.sub(r"[\w.+-]+@[\w.-]+", "***", _redact_engine_output(str(detail or "")))
         safe = re.sub(r'("(?:password|password_token)"\s*:\s*)"(?:[^"\\]|\\.)*"',
                       r'\1"***"', safe, flags=re.IGNORECASE)
         with _DIAGNOSTIC_LOCK:
@@ -144,19 +146,20 @@ def _unhandled_exception(exc_type, exc_value, exc_traceback):
 sys.excepthook = _unhandled_exception
 
 def find_ipatool():
-    """"""
-    cands = []
+    """Use only the pinned component; a broken package cannot use a stale neighbor."""
+    import hashlib
+    from prepare_engine import EXE_SHA256
     if _MEIPASS:
-        # Do not silently fall back to a stale or experimental engine.
-        cands += [
-            os.path.join(_MEIPASS, "ipatool", "majd", "ipatool.exe"),
-        ]
-    cands += [
-        os.path.join(APP_DIR, "ipatool", "majd", "ipatool.exe"),
-    ]
+        cands = [os.path.join(_MEIPASS, "ipatool", "majd", "ipatool.exe")]
+    else:
+        cands = [os.path.join(APP_DIR, "ipatool", "majd", "ipatool.exe")]
     for c in cands:
-        if os.path.exists(c):
-            return c
+        try:
+            with open(c, "rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() == EXE_SHA256:
+                    return c
+        except OSError:
+            continue
     return None
 
 IPATOOL_PATH = find_ipatool()
@@ -192,7 +195,7 @@ def _normalize_2fa_code(value):
 # ─────────────────────────────────────────────
 LANGUAGE_MODE = "auto"  # auto: 跟随 Windows 系统语言；zh: 中文；en: English
 STARTUP_REPO_URL = "https://github.com/mango6i/iOSAppDownloader"
-APP_VERSION = "1.0.8"
+APP_VERSION = "1.0.9"
 
 TRANSLATIONS = {
     "zh": {
@@ -1179,13 +1182,14 @@ class SettingsDialog(QDialog):
 
     def _run_tool_async(self, args, callback, timeout=60, proxy=None):
         w = ToolWorker(args, timeout, proxy=proxy)
+        revision = _AUTH_REVISION
         if list(args[:2]) == ["auth", "login"]:
             w.progress.connect(self._on_login_progress)
         self._threads.append(w)
         _ACTIVE_TOOL_WORKERS.add(w)
 
         def _slot(rc, out):
-            if self._closing:
+            if self._closing or (list(args[:2]) == ["auth", "info"] and revision != _AUTH_REVISION):
                 return
             try:
                 callback(rc, out)
@@ -1490,7 +1494,7 @@ class SettingsDialog(QDialog):
     def _do_login(self):
         if self._downloads_prevent_auth_change():
             return
-        if self._login_busy or self._closing:
+        if self._login_busy or self._logout_busy or self._closing:
             return
         global APPLE_ID_SAVE
         email = self.email_edit.text().strip()
@@ -1511,9 +1515,10 @@ class SettingsDialog(QDialog):
         self._run_login(email, pwd)
 
     def _run_login(self, email, pwd, code=""):
-        if getattr(self, "_login_busy", False):
+        if self._login_busy or self._logout_busy or self._closing:
             return
         if not code:
+            self._invalidate_account_status()
             # Clear the old local state in run_tool before the password request.
             # Apple, not this client, decides whether a new 2FA challenge follows.
             _clear_login_challenge_proxy()
@@ -1669,9 +1674,9 @@ class SettingsDialog(QDialog):
         MacStyleMessageBox(self, title=localized("登录未完成", "Sign-in did not complete"), message=message, icon_type="warning").exec()
 
     def _do_login_with_2fa(self):
-        if getattr(self, "_login_busy", False):
+        if self._login_busy or self._logout_busy or self._closing:
             return
-        if getattr(self, "_login_phase", "") not in ("waiting_code", "idle"):
+        if self._login_phase != "waiting_code":
             return
         email = self.email_edit.text().strip()
         if email != self._pending_email:
@@ -1695,7 +1700,7 @@ class SettingsDialog(QDialog):
     def _do_logout(self):
         if self._downloads_prevent_auth_change():
             return
-        if getattr(self, "_logout_busy", False):
+        if self._logout_busy or self._login_busy or self._closing:
             return
         if not IPATOOL_PATH or not os.path.exists(IPATOOL_PATH):
             MacStyleMessageBox(self, title=tr("component_error_title"),
@@ -1704,6 +1709,9 @@ class SettingsDialog(QDialog):
                                icon_type="warning").exec()
             return
         self._logout_busy = True
+        self._invalidate_account_status()
+        self.twofa_btn.setEnabled(False)
+        self.twofa_row_widget.setVisible(False)
         self._login_phase = "logging_out"
         self.logout_btn.setEnabled(False)
         self.logout_btn.setText(tr("logout_progress"))
@@ -1717,19 +1725,27 @@ class SettingsDialog(QDialog):
         self.logout_btn.setEnabled(True)
         self.logout_btn.setText(tr("logout"))
         self.login_btn.setEnabled(True)
+        self.twofa_btn.setEnabled(True)
         low = (out or "").lower()
-        _clear_runtime_auth(revoke=(rc != 0))
+        cleaned = _clear_runtime_auth(revoke=(rc != 0))
         global APPLE_ID_SAVE
         APPLE_ID_SAVE = ""
         self.email_edit.clear()
         self.pwd_edit.clear()
         self.twofa_edit.clear()
         self._pending_pwd = ""
+        self._pending_email = ""
         _clear_login_challenge_proxy()
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_on_login_status"):
+            parent._on_login_status(1, "")
+        if not cleaned:
+            self.status_card.setText(localized("本地凭据清理失败，请完全退出软件后重试。",
+                                               "Local credentials could not be cleared. Fully exit the app and retry."))
+            MacStyleMessageBox(self, title=localized("注销未完成", "Sign-out incomplete"),
+                               message=self.status_card.text(), icon_type="warning").exec()
+            return
         if rc == 0:
-            parent = self.parent()
-            if parent is not None and hasattr(parent, "_on_login_status"):
-                parent._on_login_status(1, "")
             MacStyleMessageBox(self, title=tr("logged_out_title"), message=tr("logged_out_message"), icon_type="success").exec()
         elif any(k in low for k in ("not logged", "not authenticated", "could not find",
                                     "no session", "keychain", "not signed")):
@@ -1742,6 +1758,16 @@ class SettingsDialog(QDialog):
                                        (rc, (out or "")[-400:]),
                                icon_type="info").exec()
         self._refresh_status()
+
+    def _invalidate_account_status(self):
+        global _AUTH_REVISION
+        _AUTH_REVISION += 1
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "_on_login_status"):
+            parent._pre_check_busy = False
+            parent._on_login_status(1, "")
+            if hasattr(parent, "_reset_catalog"):
+                parent._reset_catalog()
 
     def _downloads_prevent_auth_change(self):
         parent = self.parent()
@@ -2014,7 +2040,9 @@ def safe_filename(name, version, app_id, version_id=""):
     def component(value, limit, fallback):
         value = unicodedata.normalize("NFC", str(value or ""))
         cleaned = "".join(c for c in value if c.isalnum() or c in "._-").strip(" .")
-        return cleaned[:limit].rstrip(" .") or fallback
+        # Windows limits a filename in UTF-16 units, not Python characters.
+        cleaned = cleaned.encode("utf-16-le")[:limit * 2].decode("utf-16-le", errors="ignore")
+        return cleaned.rstrip(" .") or fallback
     # IDs keep identically named apps and versions with missing labels distinct.
     return "%s_%s_%s_%s.ipa" % (
         component(name, 70, "app"), component(version, 35, "unknown"),
@@ -2122,6 +2150,8 @@ def api_search_apps(keyword, country="cn", limit=50, cancel=None):
 def api_fetch_history_local(app_id, cancel=None):
     """"""
     out = []
+    seen = set()
+    received = 0
     deadline = time.monotonic() + 45
     for page in range(1, 61):
         _check_request_cancelled(cancel)
@@ -2139,16 +2169,24 @@ def api_fetch_history_local(app_id, cancel=None):
             if out:
                 break
             raise
-        if d.get("code") != 200:
+        if not isinstance(d, dict) or d.get("code") != 200:
             break
         rows = d.get("data") or []
-        if not rows:
+        if not isinstance(rows, list) or not rows:
             break
+        received += len(rows)
+        before = len(seen)
         for it in rows:
+            if not isinstance(it, dict):
+                continue
             bv = it.get("bundle_version")
             identifier = str(it.get("external_identifier") or "")
-            if not bv or not identifier.isascii() or not identifier.isdigit() or int(identifier) <= 0:
+            if not bv or not re.fullmatch(r"[0-9]{1,20}", identifier) or int(identifier) <= 0:
                 continue
+            identifier = str(int(identifier))
+            if identifier in seen:
+                continue
+            seen.add(identifier)
             try:
                 size = max(0, int(it.get("size") or 0))
             except (ValueError, TypeError, OverflowError):
@@ -2159,8 +2197,11 @@ def api_fetch_history_local(app_id, cancel=None):
                 "date": (it.get("created_at", "") or "")[:19].replace("T", " "),
                 "size": size,
             })
-        total = d.get("total")
-        if total and len(out) >= total:
+        try:
+            total = int(d.get("total") or 0)
+        except (ValueError, TypeError, OverflowError):
+            total = 0
+        if len(seen) == before or (total > 0 and received >= total):
             break
     return out
 
@@ -2711,8 +2752,10 @@ def _clear_runtime_auth(revoke=True):
     _clear_login_challenge_proxy()
     try:
         _ENGINE_SESSION.clear_credentials()
+        return True
     except Exception as exc:
         _diagnostic("auth_session_cleanup_exception", repr(exc))
+        return False
 
 
 def _shutdown_engine():
@@ -3060,7 +3103,7 @@ class DownloadWorker(QThread):
         self._proc_lock = threading.Lock()
         self._action = ""
         self._proc = None
-        self._last_activity = time.time()
+        self._last_activity = time.monotonic()
 
     def pause(self):
         self._action = "paused"
@@ -3155,18 +3198,18 @@ class DownloadWorker(QThread):
                                     stderr=subprocess.STDOUT, env=env, text=True,
                                     encoding="utf-8", errors="replace", bufsize=1)
             self._proc = proc
-        self._last_activity = time.time()
+        self._last_activity = time.monotonic()
         stall_timeout = 600
         monitor_stop = threading.Event()
         output_lines = []
 
         def _monitor_file():
-            started = time.time()
+            started = time.monotonic()
             last_t = started
             last_size = self._current_size(q)
             speed = 0.0
             while not monitor_stop.wait(0.5):
-                now = time.time()
+                now = time.monotonic()
                 size = self._current_size(q)
                 delta_t = max(0.001, now - last_t)
                 if size > last_size:
@@ -3196,10 +3239,10 @@ class DownloadWorker(QThread):
         monitor = threading.Thread(target=_monitor_file, daemon=True)
         monitor.start()
         try:
-            for raw in proc.stdout:
+            for raw in iter(lambda: proc.stdout.readline(65536), ""):
                 piece = _redact_engine_output(raw.strip())
                 if piece:
-                    self._last_activity = time.time()
+                    self._last_activity = time.monotonic()
                     output_lines.append(piece)
                     if len(output_lines) > 80:
                         del output_lines[:20]
@@ -3430,6 +3473,10 @@ class TransparentMacWindow(QMainWindow):
         self._history_generation += 1
         worker = self.worker
         self.worker = None
+        if hasattr(self, "search_btn"):
+            self.search_btn.setEnabled(True)
+        if hasattr(self, "history_load_btn"):
+            self.history_load_btn.setEnabled(True)
         if worker is None:
             return
         try:
@@ -3652,11 +3699,12 @@ class TransparentMacWindow(QMainWindow):
 
     def _run_tool_async(self, args, callback, timeout=60):
         w = ToolWorker(args, timeout)
+        revision = _AUTH_REVISION
         self._threads.append(w)
         _ACTIVE_TOOL_WORKERS.add(w)
 
         def _slot(rc, out):
-            if getattr(self, "_closing", False):
+            if getattr(self, "_closing", False) or revision != _AUTH_REVISION:
                 return
             try:
                 callback(rc, out)
@@ -3755,7 +3803,6 @@ class TransparentMacWindow(QMainWindow):
         layout.setSpacing(10)
 
         input_style = INPUT_STYLE.replace("font-size:13px", "font-size:14px")
-        combo_style = COMBO_STYLE
         btn_blue = ("QPushButton{background:rgba(0,122,255,210);color:#fff;border:none;border-radius:10px;"
                    "font-size:14px;font-weight:600;padding:6px 22px;outline:none;}"
                    "QPushButton:hover{background:rgba(0,100,220,230);}"
@@ -3827,10 +3874,10 @@ class TransparentMacWindow(QMainWindow):
         limit = self.limit_combo.currentData() or 5
         global COUNTRY_SAVE
         COUNTRY_SAVE = country
+        self._reset_catalog()
         self.search_btn.setEnabled(False)
         self.search_hint.setText(
             tr("searching") % (kw, self.country_combo.currentText(), limit))
-        self._stop_content_worker()
         generation = self._search_generation
         worker = SearchWorker(kw, country, limit)
         self.worker = worker
@@ -3848,6 +3895,9 @@ class TransparentMacWindow(QMainWindow):
         if index < 0:
             return
         country = self.country_combo.itemData(index)
+        global COUNTRY_SAVE
+        COUNTRY_SAVE = country or "cn"
+        self._reset_catalog()
         if not country or country == "cn":
             return
         region = self.country_combo.itemText(index)
@@ -3856,6 +3906,19 @@ class TransparentMacWindow(QMainWindow):
             title=tr("region_notice_title"),
             message=tr("region_notice_message") % region,
             icon_type="info").exec()
+
+    def _reset_catalog(self):
+        self._stop_content_worker()
+        self.current_app = None
+        self.search_results = []
+        self.history_rows = []
+        self.search_list.clear()
+        self.history_table.setRowCount(0)
+        self.search_btn.setEnabled(True)
+        self.history_load_btn.setEnabled(True)
+        self.history_select_all_btn.setText(tr("select_all"))
+        self.search_hint.setText(localized("请搜索应用。", "Search for an app."))
+        self.history_app_info.setText(tr("choose_app_message"))
 
     def _make_app_item_widget(self, a):
         """"""
@@ -4002,7 +4065,6 @@ class TransparentMacWindow(QMainWindow):
         btn_blue = ("QPushButton{background:rgba(0,122,255,210);color:#fff;border:none;border-radius:10px;"
                    "font-size:13px;font-weight:600;padding:6px 18px;}"
                    "QPushButton:hover{background:rgba(0,100,220,230);}")
-        combo_style = COMBO_STYLE
         table_style = ("QTableWidget{background:rgba(255,255,255,55);border:1px solid rgba(255,255,255,100);"
                        "border-radius:12px;font-size:13px;color:#222;gridline-color:rgba(0,0,0,0);}"
                        "QHeaderView::section{background:rgba(0,122,255,120);color:#fff;padding:7px 6px;border:none;"
@@ -4033,7 +4095,7 @@ class TransparentMacWindow(QMainWindow):
         self.history_mode_combo.addItem(tr("login_free_lookup"), "local")
         style_combo_clean(self.history_mode_combo)
         self.history_mode_combo.currentIndexChanged.connect(
-            lambda _i: setattr(self, "history_mode", self.history_mode_combo.currentData()))
+            self._on_history_mode_changed)
         ctrl.addWidget(self.history_mode_combo)
         self.history_load_btn = QPushButton(tr("load_history"))
         self.history_load_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -4083,6 +4145,13 @@ class TransparentMacWindow(QMainWindow):
         layout.addWidget(self.history_table, 1)
         return w
 
+    def _on_history_mode_changed(self, _index):
+        self.history_mode = self.history_mode_combo.currentData()
+        self._stop_content_worker()
+        self.history_rows = []
+        self.history_table.setRowCount(0)
+        self.history_select_all_btn.setText(tr("select_all"))
+
     def _load_history_for_current(self):
         if not self.current_app:
             MacStyleMessageBox(self, title=tr("choose_app_title"),
@@ -4091,9 +4160,9 @@ class TransparentMacWindow(QMainWindow):
         app = self.current_app
         self.history_app_info.setText(
             tr("current_app") % (app["track_name"], app["bundle_id"], app["track_id"]))
+        self._stop_content_worker()
         self.history_load_btn.setEnabled(False)
         self.history_table.setRowCount(0)
-        self._stop_content_worker()
         generation = self._history_generation
         worker = HistoryWorker(
             app["track_id"], self.history_mode,
@@ -4302,7 +4371,11 @@ class TransparentMacWindow(QMainWindow):
         task = next((q for q in self.download_queue if q["id"] == task_id), None)
         if not task:
             return
-        task.update(update or {})
+        update = dict(update or {})
+        if task.get("status") in ("paused", "cancelled", "queued") and update.get("status") == "downloading":
+            update.pop("status", None)
+            update["speed"] = 0.0
+        task.update(update)
         self._update_download_queue_row(task_id)
         self._update_overall_download_progress()
 
@@ -4313,8 +4386,8 @@ class TransparentMacWindow(QMainWindow):
             task["status"] = result.get("status") or ("completed" if result.get("ok") else "failed")
             task["error"] = result.get("reason") or ""
             task["speed"] = 0.0
-            if task.get("_remove_when_done"):
-                self._remove_partial_files(task)
+            if task.pop("_resume_when_done", False) and not task.get("_remove_when_done"):
+                task["status"] = "queued"
         self._update_download_queue_row(task_id)
         QTimer.singleShot(80, lambda tid=task_id, w=worker: self._finalize_download_worker(tid, w))
 
@@ -4324,6 +4397,7 @@ class TransparentMacWindow(QMainWindow):
             return
         if self._download_workers.get(task_id) is worker:
             self._download_workers.pop(task_id, None)
+        worker.deleteLater()
         if getattr(self, "_closing", False):
             return
         task = next((q for q in self.download_queue if q["id"] == task_id), None)
@@ -4408,6 +4482,11 @@ class TransparentMacWindow(QMainWindow):
         key = (str(d["app_id"]), str(d["version_id"]))
         for q in self.download_queue:
             if (str(q["app_id"]), str(q["version_id"])) == key:
+                if q.get("status") == "completed" and not _is_valid_ipa(q["out"], q.get("bundle", "")):
+                    q["status"] = "queued"
+                    q["downloaded"] = 0
+                    q["percent"] = 0
+                    return True
                 if q.get("status") in ("failed", "cancelled"):
                     q["status"] = "queued"
                     q["error"] = ""
@@ -4481,7 +4560,6 @@ class TransparentMacWindow(QMainWindow):
         layout.setContentsMargins(20, 12, 20, 12)
         layout.setSpacing(10)
 
-        input_style = INPUT_STYLE
         btn_blue = ("QPushButton{background:rgba(0,122,255,210);color:#fff;border:none;border-radius:10px;"
                    "font-size:14px;font-weight:600;padding:6px 22px;}"
                    "QPushButton:hover{background:rgba(0,100,220,230);}"
@@ -4720,7 +4798,7 @@ class TransparentMacWindow(QMainWindow):
         if not task:
             return
         status = task.get("status")
-        if status == "completed":
+        if status == "completed" and _is_valid_ipa(task["out"], task.get("bundle", "")):
             try:
                 os.startfile(os.path.dirname(task["out"]) or IPAS_DIR)
             except Exception:
@@ -4728,6 +4806,7 @@ class TransparentMacWindow(QMainWindow):
             return
         if status == "downloading":
             task["status"] = "paused"
+            task.pop("_resume_when_done", None)
             worker = self._download_workers.get(task_id)
             if worker:
                 worker.pause()
@@ -4735,10 +4814,18 @@ class TransparentMacWindow(QMainWindow):
             return
         if status == "queued":
             task["status"] = "paused"
+            task.pop("_resume_when_done", None)
+            worker = self._download_workers.get(task_id)
+            if worker:
+                worker.pause()
             self._update_download_queue_row(task_id)
             return
         task["status"] = "queued"
         task["error"] = ""
+        if task_id in self._download_workers:
+            task["_resume_when_done"] = True
+            self._update_download_queue_row(task_id)
+            return
         self._download_session_ids.add(task_id)
         self._update_download_queue_row(task_id)
         self._start_download([task])
@@ -4779,9 +4866,15 @@ class TransparentMacWindow(QMainWindow):
             return
         tasks = []
         for task in self.download_queue:
+            if task.get("status") == "completed" and not _is_valid_ipa(task["out"], task.get("bundle", "")):
+                task["status"] = "queued"
+                task["downloaded"] = 0
+                task["percent"] = 0
             if task.get("status") in ("paused", "failed", "cancelled"):
                 task["status"] = "queued"
                 task["error"] = ""
+                if task["id"] in self._download_workers:
+                    task["_resume_when_done"] = True
             if task.get("status") == "queued":
                 tasks.append(task)
                 self._download_session_ids.add(task["id"])
@@ -5003,6 +5096,8 @@ class TransparentMacWindow(QMainWindow):
             MacStyleMessageBox(self, title=tr("choose_app_title"), message=tr("select_packages"),
                                icon_type="info").exec()
             return
+        if self._package_paths_in_use(paths):
+            return
         names = "\n".join(os.path.basename(p) for p in paths)
         dlg = MacStyleMessageBox(self, title=localized("确认删除", "Confirm deletion"),
                                  message=tr("confirm_delete_many") % (len(paths), names),
@@ -5030,6 +5125,8 @@ class TransparentMacWindow(QMainWindow):
             return
         files = [os.path.join(IPAS_DIR, f) for f in os.listdir(IPAS_DIR)
                  if f.lower().endswith(".ipa") and os.path.isfile(os.path.join(IPAS_DIR, f))]
+        if self._package_paths_in_use(files):
+            return
         if not files:
             MacStyleMessageBox(self, title=tr("choose_app_title"), message=tr("nothing_to_clear"),
                                icon_type="info").exec()
@@ -5057,6 +5154,19 @@ class TransparentMacWindow(QMainWindow):
 
 # ─────────────────────────────────────────────
 # ─────────────────────────────────────────────
+    def _package_paths_in_use(self, paths):
+        selected = {os.path.normcase(os.path.abspath(path)) for path in paths}
+        active = {os.path.normcase(os.path.abspath(task["out"])) for task in self.download_queue
+                  if task["id"] in self._download_workers}
+        if selected & active:
+            MacStyleMessageBox(self, title=localized("文件正在使用", "File is in use"),
+                               message=localized("请先暂停或结束相关下载，再删除安装包。",
+                                                 "Pause or finish the matching download before deleting its package."),
+                               icon_type="info").exec()
+            return True
+        return False
+
+
 def _frozen_smoke_test(report_path):
     """Opt-in packaging check. No Apple credentials or network requests."""
     from pathlib import Path

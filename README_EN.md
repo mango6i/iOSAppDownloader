@@ -26,7 +26,7 @@ A simple Windows tool for searching App Store apps, viewing older versions, and 
 
 ## Usage
 
-1. Double-click `iOSAppDownloader_v1.0.8.exe`.
+1. Double-click `iOSAppDownloader_v1.0.9.exe`.
 2. Open Settings and sign in with an Apple ID. If two-factor authentication is enabled, enter the 6-digit code in the verification-code field.
 3. Search for an app in App Search and double-click it to open Version History.
 4. Choose “Official version list” or “Login-free lookup”, select versions, and add them to the download queue.
@@ -80,8 +80,8 @@ The Chinese and English UI strings are centralized in the `TRANSLATIONS` diction
 
 The Windows backend is based on [majd/ipatool v2.8.1](https://github.com/majd/ipatool/releases/tag/v2.8.1), with an app-private pinned Apple root to avoid certificate-download HTTP 403, a shared known-storefront map, and non-secret region metadata for immediate account-region synchronization. It does not modify Windows certificate stores, disable TLS verification, use browser authentication, third-party signing servers, or the abandoned independent Python authentication implementation.
 
-The app version is **v1.0.8**. This revision integrates modern authentication and local Anisette provisioning, live setup messages, phone-number Apple IDs, official version discovery/metadata and historical IPA downloads. Other-platform commands and the MCP server are not exposed.
+The app version is **v1.0.9**. This revision integrates modern authentication and local Anisette provisioning, live setup messages, phone-number Apple IDs, official version discovery/metadata and historical IPA downloads. Other-platform commands and the MCP server are not exposed.
 
 Each launch has an isolated account directory and random keychain passphrase. Normal exit deletes account credentials and cookies while preserving non-secret runtime assets separately. Apple decides whether to require 2FA or push a trusted-device notification; the app cannot force either. Missing runtime components are downloaded and verified by upstream on first use, which may take longer.
 
-Source setup: `pip install -r requirements.txt`, then `python prepare_engine.py` (reproduces the pinned source compatibility build, verifies the final executable, and reuses a verified engine). Build tools are temporary and not installed globally. Tests: `python -m unittest test_engine_adapter -v`. Build: `pyinstaller --clean --noconfirm ios_old_app_downloader.spec`. Offline packaged check: `iOSAppDownloader_v1.0.8.exe --self-test report.json`; it does not sign in or purchase anything. Use an isolated Python environment to avoid incompatible Qt extensions left by interpreter upgrades. End users need no Python, Go, or certificate installation.
+Source setup: `pip install -r requirements.txt`, then `python prepare_engine.py` (reproduces the pinned source compatibility build, verifies the final executable, and reuses a verified engine). Build tools are temporary and not installed globally. Tests: `python -m unittest test_engine_adapter -v`. Build: `pyinstaller --clean --noconfirm ios_old_app_downloader.spec`. Offline packaged check: `iOSAppDownloader_v1.0.9.exe --self-test report.json`; it does not sign in or purchase anything. Use an isolated Python environment to avoid incompatible Qt extensions left by interpreter upgrades. End users need no Python, Go, or certificate installation.

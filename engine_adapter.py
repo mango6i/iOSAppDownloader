@@ -12,8 +12,11 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 
-from prepare_engine import VERSION as ENGINE_VERSION
+from prepare_engine import VERSION
+
+ENGINE_VERSION = VERSION
 
 # Optional local seeds must match the modern framework profile pinned by 2.8.1.
 # Never copy the incompatible 2.7 CommerceKit/CoreFP profile into the new cache.
@@ -110,7 +113,7 @@ def version_rows(out):
             value = record.get("externalVersionIdentifiers")
             if isinstance(value, list):
                 ids = [str(item).strip() for item in value if not isinstance(item, bool)]
-    valid = {value for value in ids if value.isascii() and value.isdigit() and int(value) > 0}
+    valid = {str(int(value)) for value in ids if re.fullmatch(r"[0-9]{1,20}", value) and int(value) > 0}
     return [{"version": "", "external_id": value, "date": "", "size": 0}
             for value in sorted(valid, key=int, reverse=True)]
 
@@ -291,20 +294,33 @@ class EngineSession:
         proc = self.launch(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
         deadline = time.monotonic() + timeout
-        output_queue = queue.Queue()
-        output = []
+        output_queue = queue.Queue(maxsize=128)
+        output = deque()
+        output_size = 0
+        reader_stop = threading.Event()
+
+        def enqueue(item):
+            while not reader_stop.is_set():
+                try:
+                    output_queue.put(item, timeout=0.1)
+                    return
+                except queue.Full:
+                    continue
 
         def read_output():
             # On Windows communicate(timeout) does not expose partial output.
             # Read on a separate thread so JSON messages arrive before exit,
             # while the calling thread can still cancel a silent CLI.
             try:
-                for line in proc.stdout:
-                    output_queue.put(("line", line))
+                while not reader_stop.is_set():
+                    line = proc.stdout.readline(65536)
+                    if not line:
+                        break
+                    enqueue(("line", line))
             except Exception as exc:
-                output_queue.put(("error", exc))
+                enqueue(("error", exc))
             finally:
-                output_queue.put(("end", None))
+                enqueue(("end", None))
 
         reader = threading.Thread(target=read_output, daemon=True)
         reader.start()
@@ -327,11 +343,18 @@ class EngineSession:
                     ended = True
                 else:
                     output.append(value)
+                    output_size += len(value)
+                    while output_size > 1024 * 1024 and len(output) > 1:
+                        output_size -= len(output.popleft())
                     if on_output and value.strip():
                         on_output(value.rstrip("\r\n"))
         finally:
+            reader_stop.set()
             if proc.poll() is None:
-                proc.kill()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
                 proc.wait(timeout=5)
             reader.join(timeout=5)
             proc.stdout.close()

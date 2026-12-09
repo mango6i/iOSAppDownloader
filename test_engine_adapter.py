@@ -18,6 +18,22 @@ from engine_adapter import EngineSession, auth_result, version_rows, redact_outp
 
 
 class AdapterTests(unittest.TestCase):
+    def test_cli_output_is_bounded_without_losing_final_result(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = EngineSession(folder)
+            script = "import sys; sys.stdout.write(('x' * 8192 + '\\n') * 600); print('FINAL-RESULT')"
+            rc, output = session.execute([sys.executable, "-c", script], os.environ.copy(), 15)
+            self.assertEqual(rc, 0)
+            self.assertLessEqual(len(output), 1024 * 1024)
+            self.assertTrue(output.endswith("FINAL-RESULT\n"))
+            self.assertFalse(session._processes)
+            session.clear_credentials()
+
+    def test_version_ids_canonicalized_and_hostile_numbers_rejected(self):
+        rows = version_rows(json.dumps({"success": True, "externalVersionIdentifiers":
+                                       ["001", "1", "0", "9" * 5000, True, "２"]}))
+        self.assertEqual([row["external_id"] for row in rows], ["1"])
+
     def test_build_overlay_is_identical_for_lf_and_windows_crlf(self):
         from build_engine import copy_build_text
         with tempfile.TemporaryDirectory() as folder:
@@ -223,6 +239,158 @@ class AdapterTests(unittest.TestCase):
 
 
 class GuiIntegrationTests(unittest.TestCase):
+    def test_login_and_code_submission_ignored_during_signout(self):
+        self.dialog._logout_busy = True
+        with patch.object(self.dialog, "_run_tool_async") as run:
+            self.dialog._run_login("test@example.invalid", "fake")
+            self.dialog._do_login_with_2fa()
+            run.assert_not_called()
+
+    def test_signout_ignored_during_login(self):
+        self.dialog._login_busy = True
+        with patch.object(self.dialog, "_run_tool_async") as run:
+            self.dialog._do_logout()
+            run.assert_not_called()
+
+    def test_signout_failure_still_clears_parent_login_status(self):
+        parent = SimpleNamespace(_on_login_status=Mock())
+        with patch.object(self.dialog, "parent", return_value=parent), \
+                patch.object(self.gui, "_clear_runtime_auth", return_value=True), \
+                patch.object(self.dialog, "_refresh_status"):
+            self.dialog._on_logout_done(1, '{"error":"network failed"}')
+        parent._on_login_status.assert_called_once_with(1, "")
+
+    def test_cleanup_failure_is_not_reported_as_successful_signout(self):
+        with patch.object(self.gui, "_clear_runtime_auth", return_value=False), \
+                patch.object(self.dialog, "_refresh_status") as refresh:
+            self.dialog._on_logout_done(0, '{"success":true}')
+            refresh.assert_not_called()
+            self.assertIn("凭据", self.dialog.status_card.text())
+
+    def test_stale_auth_info_cannot_restore_login_after_account_change(self):
+        for use_settings in (False, True):
+            window = self.dialog if use_settings else self._region_test_window()
+            worker = self.gui.ToolWorker(["auth", "info"])
+            callback = Mock()
+            with patch.object(self.gui, "ToolWorker", return_value=worker), \
+                    patch.object(worker, "start"), patch.object(self.gui, "_AUTH_REVISION", 10):
+                window._run_tool_async(["auth", "info"], callback)
+                self.gui._AUTH_REVISION += 1
+                worker.done.emit(0, '{"success":true,"email":"old@example.invalid"}')
+                callback.assert_not_called()
+                worker.finished.emit()
+
+    def test_country_change_cancels_old_results_and_clears_selected_app(self):
+        window = self._region_test_window()
+        window.current_app = {"track_id": 123}
+        window.search_results = [{"track_id": 123}]
+        old_generation = window._search_generation
+        window.country_combo.setCurrentIndex(window.country_combo.findData("jp"))
+        self.assertIsNone(window.current_app)
+        self.assertFalse(window.search_results)
+        window._on_search_data([{"track_id": 999}], old_generation)
+        self.assertFalse(window.search_results)
+        self.assertTrue(window.search_btn.isEnabled())
+        self.assertTrue(window.history_load_btn.isEnabled())
+
+    def test_history_mode_switch_invalidates_pending_query(self):
+        window = self._region_test_window()
+        old_generation = window._history_generation
+        window.history_table.setRowCount(1)
+        window.history_mode_combo.setCurrentIndex(window.history_mode_combo.findData("local"))
+        window._on_history_data([{"external_id": "1"}], old_generation)
+        self.assertEqual(window.history_mode, "local")
+        self.assertEqual(window.history_table.rowCount(), 0)
+
+    def test_replaced_query_restores_both_action_buttons(self):
+        window = self._region_test_window()
+        window.search_btn.setEnabled(False)
+        window.history_load_btn.setEnabled(False)
+        window._stop_content_worker()
+        self.assertTrue(window.search_btn.isEnabled())
+        self.assertTrue(window.history_load_btn.isEnabled())
+
+    def test_late_download_progress_cannot_undo_pause_or_cancel(self):
+        window = self._region_test_window()
+        for status in ("paused", "cancelled", "queued"):
+            task = {"id": "1", "status": status}
+            window.download_queue = [task]
+            with patch.object(window, "_update_download_queue_row"), \
+                    patch.object(window, "_update_overall_download_progress"):
+                window._on_download_task_update("1", {"status": "downloading", "downloaded": 100, "speed": 20})
+            self.assertEqual(task["status"], status)
+            self.assertEqual(task["speed"], 0)
+            self.assertEqual(task["downloaded"], 100)
+
+    def test_resume_while_stopping_is_retained_until_worker_finishes(self):
+        window = self._region_test_window()
+        task = {"id": "1", "status": "paused"}
+        window.download_queue = [task]
+        worker = Mock()
+        window._download_workers = {"1": worker}
+        with patch.object(window, "_update_download_queue_row"), \
+                patch.object(window, "_start_download") as start, \
+                patch.object(self.gui.QTimer, "singleShot"):
+            window._download_task_pause_resume("1")
+            start.assert_not_called()
+            window._on_single_download_done({"id": "1", "status": "paused"}, worker)
+            self.assertEqual(task["status"], "queued")
+            self.assertNotIn("_resume_when_done", task)
+
+    def test_history_deduplicates_repeated_pages_and_string_total(self):
+        page = {"code": 200, "total": "200", "data": [None,
+                {"bundle_version": "1.0", "external_identifier": "001", "size": 1},
+                {"bundle_version": "1.0", "external_identifier": "1", "size": 1}]}
+        with patch.object(self.gui, "_http_get_json", return_value=page) as fetch:
+            rows = self.gui.api_fetch_history_local(123)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual([row["external_id"] for row in rows], ["1"])
+
+    def test_filename_stays_within_windows_utf16_component_limit(self):
+        name = self.gui.safe_filename("𠮷" * 100, "𠮷" * 100, "1", "2")
+        self.assertLessEqual(len(name.encode("utf-16-le")) // 2, 165)
+
+    def test_missing_completed_file_can_be_downloaded_again(self):
+        window = self._region_test_window()
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.gui, "IPAS_DIR", folder):
+            item = {"name": "App", "app_id": "1", "version_id": "2", "bundle": "com.test", "version": "1.0"}
+            window._enqueue(item)
+            task = window.download_queue[0]
+            task.update(status="completed", percent=100)
+            self.assertTrue(window._enqueue(item))
+            self.assertEqual(task["status"], "queued")
+            self.assertEqual(task["percent"], 0)
+
+    def test_packaged_engine_never_falls_back_to_neighbor_or_tampered_file(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            external = root / "external" / "ipatool" / "majd" / "ipatool.exe"
+            external.parent.mkdir(parents=True)
+            external.write_bytes(b"verified engine fixture")
+            digest = hashlib.sha256(external.read_bytes()).hexdigest()
+            with patch.object(self.gui, "APP_DIR", str(root / "external")), \
+                    patch.object(self.gui, "_MEIPASS", str(root / "frozen")), \
+                    patch("prepare_engine.EXE_SHA256", digest):
+                self.assertIsNone(self.gui.find_ipatool())
+                bundled = root / "frozen" / "ipatool" / "majd" / "ipatool.exe"
+                bundled.parent.mkdir(parents=True)
+                bundled.write_bytes(b"tampered")
+                self.assertIsNone(self.gui.find_ipatool())
+                bundled.write_bytes(external.read_bytes())
+                self.assertEqual(self.gui.find_ipatool(), str(bundled))
+
+    def test_package_delete_does_not_remove_active_download_output(self):
+        window = self._region_test_window()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "in-use.ipa"
+            path.write_bytes(b"being patched")
+            window.download_queue = [{"id": "1", "out": str(path)}]
+            window._download_workers = {"1": Mock()}
+            with patch.object(window, "_install_collect_selected_paths", return_value=[str(path)]):
+                window._install_delete_selected()
+            self.assertEqual(path.read_bytes(), b"being patched")
+
     @classmethod
     def setUpClass(cls):
         import ios_old_app_downloader as gui
@@ -425,7 +593,7 @@ class GuiIntegrationTests(unittest.TestCase):
     def test_stream_error_stops_monitor_and_child_process(self):
         worker = self.gui.DownloadWorker("", {"id": "1", "out": "unused.ipa"})
         process = MagicMock()
-        process.stdout.__iter__.side_effect = OSError("broken pipe")
+        process.stdout.readline.side_effect = OSError("broken pipe")
         process.poll.return_value = None
         monitor = Mock()
         with patch.object(self.gui, "_ipatool_env", return_value={}), \

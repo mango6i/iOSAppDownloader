@@ -26,7 +26,7 @@
 
 ## 使用说明
 
-1. 双击 `iOSAppDownloader_v1.0.8.exe`。
+1. 双击 `iOSAppDownloader_v1.0.9.exe`。
 2. 点击右上角设置按钮，登录 Apple ID；如果账号启用了双重认证，在验证码框输入 6 位验证码。
 3. 在“APP搜索”中输入应用名称并搜索，双击应用进入“历史版本”。
 4. 选择“官方版本列表”或“免登录查询”，勾选需要的版本后加入下载队列。
@@ -80,8 +80,8 @@
 
 本软件的 Apple ID 登录、版本列表和 IPA 下载能力基于 [majd/ipatool v2.8.1](https://github.com/majd/ipatool/releases/tag/v2.8.1) 的 Windows 兼容构建：将官方 Apple 根证书固定到认证进程内部，解决证书下载 HTTP 403；加入共享区域映射及安全区域元数据，修复已知商店区域发现失败并同步登录后的搜索区域。没有浏览器登录，不修改系统证书，也不使用第三方签名服务器或之前弃用的独立 Python 认证方案。
 
-当前版本为 **v1.0.8**。升级到新版认证及本地 Anisette 配置，支持登录准备进度、手机号账号、官方版本列表和版本号补全、指定历史版本下载；暂不开放 macOS/tvOS/watchOS/visionOS 或 MCP 服务。
+当前版本为 **v1.0.9**。升级到新版认证及本地 Anisette 配置，支持登录准备进度、手机号账号、官方版本列表和版本号补全、指定历史版本下载；暂不开放 macOS/tvOS/watchOS/visionOS 或 MCP 服务。
 
 每次运行使用独立账号目录与随机加密口令，退出后删除账号凭据及 Cookie；非敏感运行组件缓存单独保留。Apple 是否要求双重认证、是否向手机推送由 Apple 决定，软件不能强制其每次发通知。首次认证如缺少运行组件，官方引擎会自动下载并校验，可能耗时较长。
 
-源码运行 / 构建：先 `pip install -r requirements.txt`，再 `python prepare_engine.py`（校验并构建固定上游源码和私有证书兼容修复；构建工具只用于临时目录，已有正确组件则不重复构建）。开发验证：`python -m unittest test_engine_adapter -v`；打包：`pyinstaller --clean --noconfirm ios_old_app_downloader.spec`。成品支持离线检查：`iOSAppDownloader_v1.0.8.exe --self-test 检查报告.json`，不使用账号、不发起登录或购买。建议使用独立 Python 环境，避免系统升级后残留不兼容的 Qt 扩展。普通用户无需 Python、Go 或手动安装证书。
+源码运行 / 构建：先 `pip install -r requirements.txt`，再 `python prepare_engine.py`（校验并构建固定上游源码和私有证书兼容修复；构建工具只用于临时目录，已有正确组件则不重复构建）。开发验证：`python -m unittest test_engine_adapter -v`；打包：`pyinstaller --clean --noconfirm ios_old_app_downloader.spec`。成品支持离线检查：`iOSAppDownloader_v1.0.9.exe --self-test 检查报告.json`，不使用账号、不发起登录或购买。建议使用独立 Python 环境，避免系统升级后残留不兼容的 Qt 扩展。普通用户无需 Python、Go 或手动安装证书。
