@@ -261,11 +261,13 @@ class GuiIntegrationTests(unittest.TestCase):
         parent._on_login_status.assert_called_once_with(1, "")
 
     def test_cleanup_failure_is_not_reported_as_successful_signout(self):
-        with patch.object(self.gui, "_clear_runtime_auth", return_value=False), \
-                patch.object(self.dialog, "_refresh_status") as refresh:
-            self.dialog._on_logout_done(0, '{"success":true}')
-            refresh.assert_not_called()
-            self.assertIn("凭据", self.dialog.status_card.text())
+        for language, expected in (("zh", "本地凭据清理失败"), ("en", "Local credentials could not be cleared")):
+            with self.subTest(language=language), patch.object(self.gui, "LANGUAGE_MODE", language), \
+                    patch.object(self.gui, "_clear_runtime_auth", return_value=False), \
+                    patch.object(self.dialog, "_refresh_status") as refresh:
+                self.dialog._on_logout_done(0, '{"success":true}')
+                refresh.assert_not_called()
+                self.assertIn(expected, self.dialog.status_card.text())
 
     def test_stale_auth_info_cannot_restore_login_after_account_change(self):
         for use_settings in (False, True):
