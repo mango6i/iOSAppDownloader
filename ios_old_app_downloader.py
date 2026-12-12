@@ -2109,6 +2109,15 @@ def format_duration(seconds):
         return "%02d:%02d:%02d" % (hours, minutes, seconds)
     return "%02d:%02d" % (minutes, seconds)
 
+
+def _catalog_integer(value):
+    """Accept bounded JSON integers or ASCII decimal strings, never truncate IDs."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    # bool is an int subclass. Reject it, fractions, and values too large for Qt.
+    return value if type(value) is int and 0 < value < 2**63 else 0
+
+
 def api_search_apps(keyword, country="cn", limit=50, cancel=None):
     """"""
     query = urllib.parse.urlencode({
@@ -2127,16 +2136,13 @@ def api_search_apps(keyword, country="cn", limit=50, cancel=None):
     for r in rows:
         if not isinstance(r, dict):
             continue
+        track_id = _catalog_integer(r.get("trackId"))
+        if not track_id:
+            continue
 
         def text(key):
             value = r.get(key)
             return value if isinstance(value, str) else ""
-
-        def nonnegative_int(key):
-            try:
-                return max(0, int(r.get(key) or 0))
-            except (TypeError, ValueError, OverflowError):
-                return 0
 
         try:
             rating = float(r.get("averageUserRating") or 0)
@@ -2159,14 +2165,14 @@ def api_search_apps(keyword, country="cn", limit=50, cancel=None):
         out.append({
             "track_name": text("trackName"),
             "bundle_id": text("bundleId"),
-            "track_id": nonnegative_int("trackId"),
+            "track_id": track_id,
             "version": text("version"),
             "icon_100": text("artworkUrl100"),
             "icon_512": text("artworkUrl512") or text("artworkUrl100"),
-            "size": nonnegative_int("fileSizeBytes"),
+            "size": _catalog_integer(r.get("fileSizeBytes")),
             "seller": text("sellerName"),
             "rating": rating,
-            "rating_count": nonnegative_int("userRatingCount"),
+            "rating_count": _catalog_integer(r.get("userRatingCount")),
             "track_view_url": text("trackViewUrl"),
             "price": price,
             "is_free": numeric_price == 0,
@@ -2217,16 +2223,12 @@ def api_fetch_history_local(app_id, cancel=None):
             if identifier in seen:
                 continue
             seen.add(identifier)
-            try:
-                size = max(0, int(it.get("size") or 0))
-            except (ValueError, TypeError, OverflowError):
-                size = 0
             date = it.get("created_at")
             out.append({
                 "version": str(bv),
                 "external_id": identifier,
                 "date": date[:19].replace("T", " ") if isinstance(date, str) else "",
-                "size": size,
+                "size": _catalog_integer(it.get("size")),
             })
         try:
             total = int(d.get("total") or 0)
@@ -5108,15 +5110,38 @@ class TransparentMacWindow(QMainWindow):
         elif chosen == act_del:
             self._install_delete_one(path)
 
+    def _confirm_package_delete(self, paths, title, message):
+        # Qt can start AND finish a queued download during the modal dialog.
+        # Validate the whole set before deleting even the first unchanged file.
+        def snapshot():
+            entries = []
+            for path in paths:
+                try:
+                    info = os.lstat(path)
+                except OSError:
+                    return None
+                entries.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            return entries
+
+        if self._package_paths_in_use(paths):
+            return False
+        before = snapshot()
+        if before is not None:
+            dlg = MacStyleMessageBox(self, title=title, message=message,
+                                     icon_type="question", buttons=[tr("ok"), tr("cancel")])
+            if dlg.exec() != QDialog.DialogCode.Accepted or self._package_paths_in_use(paths):
+                return False
+            if snapshot() == before:
+                return True
+        MacStyleMessageBox(self, title=tr("delete_failed"), message=localized(
+            "安装包已更改或无法读取，未删除任何文件。请重新选择后再试。",
+            "A package changed or could not be read. No files were deleted. Select the packages again."),
+            icon_type="warning").exec()
+        return False
+
     def _install_delete_one(self, path):
-        if self._package_paths_in_use([path]):
-            return
-        dlg = MacStyleMessageBox(self, title=localized("确认删除", "Confirm deletion"),
-                                 message=tr("confirm_delete_one") % os.path.basename(path),
-                                 icon_type="question", buttons=[tr("ok"), tr("cancel")])
-        # Qt runs a nested event loop during confirmation. A queued download
-        # can acquire this path while the dialog is visible.
-        if dlg.exec() != QDialog.DialogCode.Accepted or self._package_paths_in_use([path]):
+        if not self._confirm_package_delete([path], localized("确认删除", "Confirm deletion"),
+                                            tr("confirm_delete_one") % os.path.basename(path)):
             return
         try:
             os.remove(path)
@@ -5157,13 +5182,9 @@ class TransparentMacWindow(QMainWindow):
             MacStyleMessageBox(self, title=tr("choose_app_title"), message=tr("select_packages"),
                                icon_type="info").exec()
             return
-        if self._package_paths_in_use(paths):
-            return
         names = "\n".join(os.path.basename(p) for p in paths)
-        dlg = MacStyleMessageBox(self, title=localized("确认删除", "Confirm deletion"),
-                                 message=tr("confirm_delete_many") % (len(paths), names),
-                                 icon_type="question", buttons=[tr("ok"), tr("cancel")])
-        if dlg.exec() != QDialog.DialogCode.Accepted or self._package_paths_in_use(paths):
+        if not self._confirm_package_delete(paths, localized("确认删除", "Confirm deletion"),
+                                            tr("confirm_delete_many") % (len(paths), names)):
             return
         failed = []
         for p in paths:
@@ -5186,16 +5207,12 @@ class TransparentMacWindow(QMainWindow):
             return
         files = [os.path.join(IPAS_DIR, f) for f in os.listdir(IPAS_DIR)
                  if f.lower().endswith(".ipa") and os.path.isfile(os.path.join(IPAS_DIR, f))]
-        if self._package_paths_in_use(files):
-            return
         if not files:
             MacStyleMessageBox(self, title=tr("choose_app_title"), message=tr("nothing_to_clear"),
                                icon_type="info").exec()
             return
-        dlg = MacStyleMessageBox(self, title=localized("确认清空", "Confirm clear"),
-                                 message=tr("confirm_clear") % (len(files), IPAS_DIR),
-                                 icon_type="question", buttons=[tr("ok"), tr("cancel")])
-        if dlg.exec() != QDialog.DialogCode.Accepted or self._package_paths_in_use(files):
+        if not self._confirm_package_delete(files, localized("确认清空", "Confirm clear"),
+                                            tr("confirm_clear") % (len(files), IPAS_DIR)):
             return
         failed = 0
         for p in files:

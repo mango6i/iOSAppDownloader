@@ -357,6 +357,42 @@ class GuiIntegrationTests(unittest.TestCase):
         self.assertEqual(rows[1]["price"], self.gui.tr("free"))
         self.assertTrue(rows[1]["is_free"])
 
+    def test_search_rejects_invalid_ids_instead_of_coercing_them_to_other_apps(self):
+        invalid = [True, False, 42.9, 42.0, None, -1, 0, "0", "1.1", "２", "9" * 350, 10**350]
+        response = {"results": [{"trackId": value, "price": 0} for value in invalid] +
+                    [{"trackId": "000405"}, {"trackId": 406}]}
+        with patch.object(self.gui, "_http_get_json", return_value=response):
+            rows = self.gui.api_search_apps("fixture")
+        self.assertEqual([row["track_id"] for row in rows], [405, 406])
+
+    def test_malformed_search_counts_and_sizes_do_not_interrupt_qt_results(self):
+        window = self._region_test_window()
+        invalid = [True, 4.5, "3.5", "9" * 350, 10**350, 2**63]
+        response = {"results": [
+            {"trackId": i, "fileSizeBytes": value, "userRatingCount": value, "averageUserRating": 4}
+            for i, value in enumerate(invalid, 1)
+        ] + [{"trackId": 123, "fileSizeBytes": "4096", "userRatingCount": 7}]}
+        with patch.object(self.gui, "_http_get_json", return_value=response):
+            rows = self.gui.api_search_apps("fixture")
+        window._on_search_data(rows)
+        self.assertEqual(window.search_list.count(), len(invalid) + 1)
+        self.assertEqual([(r["size"], r["rating_count"]) for r in rows],
+                         [(0, 0)] * len(invalid) + [(4096, 7)])
+
+    def test_malformed_history_sizes_do_not_interrupt_qt_results(self):
+        window = self._region_test_window()
+        window.current_app = {"track_name": "fixture", "track_id": 123, "bundle_id": "com.test"}
+        sizes = [True, 42.9, "9" * 350, 10**350, "1024"]
+        response = {"code": 200, "total": len(sizes), "data": [
+            {"bundle_version": "1.0", "external_identifier": str(i), "size": value}
+            for i, value in enumerate(sizes, 1)
+        ]}
+        with patch.object(self.gui, "_http_get_json", return_value=response):
+            rows = self.gui.api_fetch_history_local(123)
+        window._on_history_data(rows)
+        self.assertEqual(window.history_table.rowCount(), len(sizes))
+        self.assertEqual([row["size"] for row in rows], [0, 0, 0, 0, 1024])
+
     def test_malformed_history_date_keeps_valid_version(self):
         response = {"code": 200, "total": 2, "data": [
             {"bundle_version": "1.1", "external_identifier": "2", "size": 2, "created_at": 123},
@@ -493,6 +529,66 @@ class GuiIntegrationTests(unittest.TestCase):
                     window._download_workers.clear()
                     delete()
                     self.assertEqual(path.read_bytes(), b"fixture")
+
+    def _exercise_package_delete(self, mode, change):
+        window = self._region_test_window()
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.gui, "IPAS_DIR", folder):
+            original = Path(folder) / "first.ipa"
+            original.write_bytes(b"keep if the second file changed")
+            path = Path(folder) / "second.ipa"
+            path.write_bytes(b"old")
+            window.download_queue = [{"id": "1", "out": str(path), "status": "queued"}]
+            calls = []
+
+            def confirm():
+                if not calls:
+                    if change == "replace":
+                        # A download can start AND finish while the modal dialog is up.
+                        replacement = Path(folder) / "download.tmp"
+                        replacement.write_bytes(b"new")
+                        previous = path.stat()
+                        os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                        os.replace(replacement, path)
+                        window.download_queue[0]["status"] = "completed"
+                    elif change == "rewrite":
+                        path.write_bytes(b"new file contents")
+                    elif change == "disappear":
+                        path.unlink()
+                calls.append(True)
+                return self.gui.QDialog.DialogCode.Accepted
+
+            with patch.object(window, "_install_collect_selected_paths", return_value=[str(original), str(path)]), \
+                    patch.object(self.gui.MacStyleMessageBox, "exec", side_effect=confirm):
+                if mode == "single":
+                    window._install_delete_one(str(path))
+                elif mode == "selected":
+                    window._install_delete_selected()
+                else:
+                    window._install_clear_all()
+            self.assertTrue(calls)
+            self.assertEqual(original.exists(), mode == "single" or bool(change))
+            if change in ("replace", "rewrite"):
+                self.assertEqual(path.read_bytes(), b"new" if change == "replace" else b"new file contents")
+            else:
+                self.assertFalse(path.exists())
+            if change:
+                self.assertEqual(len(calls), 2)  # Confirmation and a changed-file notice.
+
+    def test_package_delete_stops_if_download_replaced_file_during_confirmation(self):
+        for mode in ("single", "selected", "clear"):
+            with self.subTest(mode=mode):
+                self._exercise_package_delete(mode, "replace")
+
+    def test_package_delete_stops_on_rewrite_or_missing_file_before_deleting_any(self):
+        for mode in ("single", "selected", "clear"):
+            for change in ("rewrite", "disappear"):
+                with self.subTest(mode=mode, change=change):
+                    self._exercise_package_delete(mode, change)
+
+    def test_package_delete_still_removes_unchanged_files(self):
+        for mode in ("single", "selected", "clear"):
+            with self.subTest(mode=mode):
+                self._exercise_package_delete(mode, None)
 
     def test_queue_delete_waits_for_worker_then_removes_only_partial_files(self):
         window = self._region_test_window()
