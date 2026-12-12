@@ -339,6 +339,70 @@ class GuiIntegrationTests(unittest.TestCase):
             self.assertEqual(task["status"], "queued")
             self.assertNotIn("_resume_when_done", task)
 
+    def test_malformed_optional_search_metadata_does_not_discard_other_apps(self):
+        response = {"results": [None, {"trackName": "first", "trackId": 1, "description": 123,
+                                         "currentVersionReleaseDate": None, "genres": ["Games", None],
+                                         "fileSizeBytes": "invalid", "averageUserRating": float("nan")},
+                                        {"trackName": "second", "trackId": 2, "genres": "invalid", "price": "0.00"}]}
+        with patch.object(self.gui, "_http_get_json", return_value=response):
+            rows = self.gui.api_search_apps("fixture")
+        self.assertEqual([row["track_name"] for row in rows], ["first", "second"])
+        self.assertEqual([row["genres"] for row in rows], ["Games", ""])
+        self.assertEqual(rows[0]["description"], "")
+        self.assertEqual(rows[0]["release_date"], "")
+        self.assertEqual(rows[0]["size"], 0)
+        self.assertEqual(rows[0]["rating"], 0)
+        self.assertEqual(rows[0]["price"], self.gui.tr("not_available"))
+        self.assertFalse(rows[0]["is_free"])
+        self.assertEqual(rows[1]["price"], self.gui.tr("free"))
+        self.assertTrue(rows[1]["is_free"])
+
+    def test_search_rejects_invalid_ids_instead_of_coercing_them_to_other_apps(self):
+        invalid = [True, False, 42.9, 42.0, None, -1, 0, "0", "1.1", "２", "9" * 350, 10**350]
+        response = {"results": [{"trackId": value, "price": 0} for value in invalid] +
+                    [{"trackId": "000405"}, {"trackId": 406}]}
+        with patch.object(self.gui, "_http_get_json", return_value=response):
+            rows = self.gui.api_search_apps("fixture")
+        self.assertEqual([row["track_id"] for row in rows], [405, 406])
+
+    def test_malformed_search_counts_and_sizes_do_not_interrupt_qt_results(self):
+        window = self._region_test_window()
+        invalid = [True, 4.5, "3.5", "9" * 350, 10**350, 2**63]
+        response = {"results": [
+            {"trackId": i, "fileSizeBytes": value, "userRatingCount": value, "averageUserRating": 4}
+            for i, value in enumerate(invalid, 1)
+        ] + [{"trackId": 123, "fileSizeBytes": "4096", "userRatingCount": 7}]}
+        with patch.object(self.gui, "_http_get_json", return_value=response):
+            rows = self.gui.api_search_apps("fixture")
+        window._on_search_data(rows)
+        self.assertEqual(window.search_list.count(), len(invalid) + 1)
+        self.assertEqual([(r["size"], r["rating_count"]) for r in rows],
+                         [(0, 0)] * len(invalid) + [(4096, 7)])
+
+    def test_malformed_history_sizes_do_not_interrupt_qt_results(self):
+        window = self._region_test_window()
+        window.current_app = {"track_name": "fixture", "track_id": 123, "bundle_id": "com.test"}
+        sizes = [True, 42.9, "9" * 350, 10**350, "1024"]
+        response = {"code": 200, "total": len(sizes), "data": [
+            {"bundle_version": "1.0", "external_identifier": str(i), "size": value}
+            for i, value in enumerate(sizes, 1)
+        ]}
+        with patch.object(self.gui, "_http_get_json", return_value=response):
+            rows = self.gui.api_fetch_history_local(123)
+        window._on_history_data(rows)
+        self.assertEqual(window.history_table.rowCount(), len(sizes))
+        self.assertEqual([row["size"] for row in rows], [0, 0, 0, 0, 1024])
+
+    def test_malformed_history_date_keeps_valid_version(self):
+        response = {"code": 200, "total": 2, "data": [
+            {"bundle_version": "1.1", "external_identifier": "2", "size": 2, "created_at": 123},
+            {"bundle_version": "1.0", "external_identifier": "1", "size": 1, "created_at": "2026-01-01T02:03:04Z"},
+        ]}
+        with patch.object(self.gui, "_http_get_json", return_value=response):
+            rows = self.gui.api_fetch_history_local(1)
+        self.assertEqual([r["external_id"] for r in rows], ["2", "1"])
+        self.assertEqual([r["date"] for r in rows], ["", "2026-01-01 02:03:04"])
+
     def test_history_deduplicates_repeated_pages_and_string_total(self):
         page = {"code": 200, "total": "200", "data": [None,
                 {"bundle_version": "1.0", "external_identifier": "001", "size": 1},
@@ -392,6 +456,179 @@ class GuiIntegrationTests(unittest.TestCase):
             with patch.object(window, "_install_collect_selected_paths", return_value=[str(path)]):
                 window._install_delete_selected()
             self.assertEqual(path.read_bytes(), b"being patched")
+
+    def test_right_click_delete_does_not_remove_active_install_package(self):
+        window = self._region_test_window()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.ipa"
+            path.write_bytes(b"fixture")
+            item = self.gui.QListWidgetItem("fixture")
+            item.setData(self.gui.Qt.ItemDataRole.UserRole, str(path))
+            window.download_queue = [{"id": "1", "out": str(path)}]
+            window._download_workers = {"1": Mock()}
+            open_action, copy_action, delete_action = object(), object(), object()
+            with patch.object(window.install_list, "itemAt", return_value=item), \
+                    patch.object(self.gui, "QMenu") as menu, \
+                    patch.object(self.gui.MacStyleMessageBox, "exec", return_value=self.gui.QDialog.DialogCode.Accepted):
+                menu.return_value.addAction.side_effect = [open_action, copy_action, delete_action]
+                menu.return_value.exec.return_value = delete_action
+                window._on_install_context_menu(self.gui.QPoint(0, 0))
+            self.assertEqual(path.read_bytes(), b"fixture")
+
+    def test_single_package_delete_blocks_active_download_before_and_after_confirmation(self):
+        window = self._region_test_window()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.ipa"
+            path.write_bytes(b"fixture")
+            window.download_queue = [{"id": "1", "out": str(path)}]
+            worker = Mock()
+            with patch.object(self.gui, "MacStyleMessageBox") as message:
+                window._download_workers = {"1": worker}
+                window._install_delete_one(str(path))
+                self.assertEqual(path.read_bytes(), b"fixture")
+                self.assertEqual(message.call_count, 1)  # In-use notice, no delete confirmation.
+
+                def start_during_confirmation():
+                    window._download_workers["1"] = worker
+                    return self.gui.QDialog.DialogCode.Accepted
+
+                window._download_workers.clear()
+                message.reset_mock()
+                answers = iter([start_during_confirmation, None])
+
+                def answer():
+                    value = next(answers)
+                    return value() if callable(value) else value
+
+                message.return_value.exec.side_effect = answer
+                window._install_delete_one(str(path))
+                self.assertEqual(path.read_bytes(), b"fixture")
+                self.assertEqual(message.call_count, 2)  # Confirmation then in-use notice.
+
+                window._download_workers.clear()
+                message.return_value.exec.side_effect = None
+                message.return_value.exec.return_value = self.gui.QDialog.DialogCode.Accepted
+                window._install_delete_one(str(path))
+                self.assertFalse(path.exists())
+
+    def test_batch_delete_rechecks_after_modal_dialog(self):
+        window = self._region_test_window()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "result.ipa"
+            path.write_bytes(b"fixture")
+            window.download_queue = [{"id": "1", "out": str(path)}]
+
+            def accept(*args):
+                window._download_workers["1"] = Mock()
+                return self.gui.QDialog.DialogCode.Accepted
+
+            with patch.object(self.gui, "IPAS_DIR", folder), \
+                    patch.object(window, "_install_collect_selected_paths", return_value=[str(path)]), \
+                    patch.object(self.gui.MacStyleMessageBox, "exec", side_effect=accept):
+                for delete in (window._install_delete_selected, window._install_clear_all):
+                    window._download_workers.clear()
+                    delete()
+                    self.assertEqual(path.read_bytes(), b"fixture")
+
+    def _exercise_package_delete(self, mode, change):
+        window = self._region_test_window()
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.gui, "IPAS_DIR", folder):
+            original = Path(folder) / "first.ipa"
+            original.write_bytes(b"keep if the second file changed")
+            path = Path(folder) / "second.ipa"
+            path.write_bytes(b"old")
+            window.download_queue = [{"id": "1", "out": str(path), "status": "queued"}]
+            calls = []
+
+            def confirm():
+                if not calls:
+                    if change == "replace":
+                        # A download can start AND finish while the modal dialog is up.
+                        replacement = Path(folder) / "download.tmp"
+                        replacement.write_bytes(b"new")
+                        previous = path.stat()
+                        os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+                        os.replace(replacement, path)
+                        window.download_queue[0]["status"] = "completed"
+                    elif change == "rewrite":
+                        path.write_bytes(b"new file contents")
+                    elif change == "disappear":
+                        path.unlink()
+                calls.append(True)
+                return self.gui.QDialog.DialogCode.Accepted
+
+            with patch.object(window, "_install_collect_selected_paths", return_value=[str(original), str(path)]), \
+                    patch.object(self.gui.MacStyleMessageBox, "exec", side_effect=confirm):
+                if mode == "single":
+                    window._install_delete_one(str(path))
+                elif mode == "selected":
+                    window._install_delete_selected()
+                else:
+                    window._install_clear_all()
+            self.assertTrue(calls)
+            self.assertEqual(original.exists(), mode == "single" or bool(change))
+            if change in ("replace", "rewrite"):
+                self.assertEqual(path.read_bytes(), b"new" if change == "replace" else b"new file contents")
+            else:
+                self.assertFalse(path.exists())
+            if change:
+                self.assertEqual(len(calls), 2)  # Confirmation and a changed-file notice.
+
+    def test_package_delete_stops_if_download_replaced_file_during_confirmation(self):
+        for mode in ("single", "selected", "clear"):
+            with self.subTest(mode=mode):
+                self._exercise_package_delete(mode, "replace")
+
+    def test_package_delete_stops_on_rewrite_or_missing_file_before_deleting_any(self):
+        for mode in ("single", "selected", "clear"):
+            for change in ("rewrite", "disappear"):
+                with self.subTest(mode=mode, change=change):
+                    self._exercise_package_delete(mode, change)
+
+    def test_package_delete_still_removes_unchanged_files(self):
+        for mode in ("single", "selected", "clear"):
+            with self.subTest(mode=mode):
+                self._exercise_package_delete(mode, None)
+
+    def test_queue_delete_waits_for_worker_then_removes_only_partial_files(self):
+        window = self._region_test_window()
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "result.ipa"
+            partials = [Path(str(output) + suffix) for suffix in (".tmp", ".part")]
+            for path in [output, *partials]:
+                path.write_bytes(b"fixture")
+            task = {"id": "1", "out": str(output), "status": "downloading"}
+            window.download_queue = [task]
+            worker = Mock()
+            worker.isRunning.return_value = True
+            window._download_workers = {"1": worker}
+            with patch.object(window, "_update_download_queue_row"), \
+                    patch.object(window, "_refresh_download_queue"), \
+                    patch.object(window, "_refresh_install_list"), \
+                    patch.object(self.gui.QTimer, "singleShot"):
+                window._download_task_delete("1")
+                worker.cancel.assert_called_once()
+                window._finalize_download_worker("1", worker)
+                self.assertTrue(all(path.exists() for path in partials))
+                self.assertIs(window._download_workers["1"], worker)
+                worker.isRunning.return_value = False
+                window._finalize_download_worker("1", worker)
+            self.assertTrue(output.exists())
+            self.assertFalse(any(path.exists() for path in partials))
+            self.assertEqual(window.download_queue, [])
+
+    def test_quick_resume_keeps_successful_final_result(self):
+        window = self._region_test_window()
+        task = {"id": "1", "status": "paused"}
+        window.download_queue = [task]
+        worker = Mock()
+        window._download_workers = {"1": worker}
+        with patch.object(window, "_update_download_queue_row"), \
+                patch.object(self.gui.QTimer, "singleShot"):
+            window._download_task_pause_resume("1")
+            window._on_single_download_done({"id": "1", "status": "completed"}, worker)
+        self.assertEqual(task["status"], "completed")
+        self.assertNotIn("_resume_when_done", task)
 
     @classmethod
     def setUpClass(cls):
@@ -737,6 +974,48 @@ class GuiIntegrationTests(unittest.TestCase):
         args = self.gui._official_version_list_args(123, "com.test.app")
         self.assertEqual(args[0], "list-versions")
         self.assertIn("iphone", args)
+
+    def test_custom_socks_proxy_never_starts_direct_http_or_engine(self):
+        worker = self.gui.DownloadWorker("", {"id": "1", "out": "unused.ipa"})
+        with patch.object(self.gui, "PROXY_MODE", "custom"), \
+                patch.object(self.gui, "PROXY_CUSTOM", "socks5://name:secret@proxy.invalid:1080"), \
+                patch.object(self.gui, "_build_opener", side_effect=AssertionError("unexpected HTTP route")) as opener, \
+                patch.object(self.gui._ENGINE_SESSION, "environment") as environment, \
+                patch.object(self.gui._ENGINE_SESSION, "clear_credentials") as clear, \
+                patch.object(self.gui._ENGINE_SESSION, "execute") as execute, \
+                patch.object(self.gui._ENGINE_SESSION, "launch") as launch:
+            with self.assertRaisesRegex(ValueError, "SOCKS"):
+                self.gui._http_get_bytes("https://example.invalid")
+            for args in (["auth", "info"], ["auth", "login", "--password", "fixture"]):
+                rc, message = self.gui.run_tool(args)
+                self.assertEqual(rc, -3)
+                self.assertIn("SOCKS", message)
+                self.assertNotIn("secret", message)
+            with self.assertRaisesRegex(ValueError, "SOCKS"):
+                worker._stream(worker.task, [])
+            for start in (opener, environment, clear, execute, launch):
+                start.assert_not_called()
+
+    def test_proxy_guard_preserves_custom_http_and_existing_auto_direct_routes(self):
+        address = "http://proxy.invalid:8080"
+        with patch.object(self.gui._ENGINE_SESSION, "environment", return_value={}) as environment, \
+                patch.object(self.gui, "PROXY_CUSTOM", address), \
+                patch.object(self.gui, "PROXY_MODE", "custom"):
+            self.assertEqual(self.gui._http_route_candidates(), [address])
+            self.gui._ipatool_env()
+            environment.assert_called_once_with(address)
+        with patch.object(self.gui._ENGINE_SESSION, "environment", return_value={}) as environment, \
+                patch.object(self.gui, "PROXY_CUSTOM", "socks5://proxy.invalid:1080"), \
+                patch.object(self.gui, "PROXY_MODE", "direct"):
+            self.assertEqual(self.gui._http_route_candidates(), [""])
+            self.gui._ipatool_env()
+            environment.assert_called_once_with("")
+        with patch.object(self.gui._ENGINE_SESSION, "environment", return_value={}) as environment, \
+                patch.object(self.gui, "PROXY_MODE", "auto"), \
+                patch.object(self.gui, "_candidate_proxies", return_value=["socks5://proxy.invalid:1080", ""]):
+            self.assertEqual(self.gui._http_route_candidates(), [""])
+            self.gui._ipatool_env(proxy="socks5://proxy.invalid:1080")
+            environment.assert_called_once_with("")
 
     def test_auto_proxy_falls_back_to_direct_without_listeners(self):
         with patch.object(self.gui, "PROXY_MODE", "auto"), patch.object(self.gui, "_local_proxy_cache", None), \
