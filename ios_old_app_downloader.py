@@ -1918,6 +1918,7 @@ import urllib.request, urllib.parse
 
 def _http_route_candidates():
     """"""
+    _check_custom_http_proxy()
     try:
         values = _candidate_proxies()
     except Exception:
@@ -2416,6 +2417,15 @@ def _normalize_proxy(value):
     return value if "://" in value else "http://" + value
 
 
+def _check_custom_http_proxy():
+    # Unsupported proxy schemes must not turn an explicit user choice into a
+    # direct request. Automatic mode keeps its existing route fallback policy.
+    if PROXY_MODE == "custom" and _normalize_proxy(PROXY_CUSTOM).lower().startswith("socks"):
+        raise ValueError(localized(
+            "搜索和下载组件不支持自定义 SOCKS 代理。请改用 HTTP(S) 代理；没有改用直连。",
+            "Search and the download component do not support a custom SOCKS proxy. Use an HTTP(S) proxy. No direct connection was attempted."))
+
+
 def _http_proxy_for_ipatool(proxy_url):
     if not proxy_url:
         return ""
@@ -2804,6 +2814,7 @@ atexit.register(_shutdown_engine)
 
 
 def _ipatool_env(for_login=False, use_proxy=True, proxy=None):
+    _check_custom_http_proxy()
     if proxy is None:
         proxy = _resolve_proxy(use_proxy)
     return _ENGINE_SESSION.environment(_http_proxy_for_ipatool(proxy))
@@ -2885,6 +2896,10 @@ def _redact_engine_output(out, secrets=()):
 def run_tool(args, timeout=120, proxy=None, cancel=None, progress=None):
     if not IPATOOL_PATH or not os.path.exists(IPATOOL_PATH):
         return -1, "ipatool.exe not found"
+    try:
+        _check_custom_http_proxy()
+    except ValueError as exc:
+        return -3, str(exc)
     args = list(args)
     command = _ipatool_command(args)
     is_login = args[:2] == ["auth", "login"]

@@ -879,6 +879,48 @@ class GuiIntegrationTests(unittest.TestCase):
         self.assertEqual(args[0], "list-versions")
         self.assertIn("iphone", args)
 
+    def test_custom_socks_proxy_never_starts_direct_http_or_engine(self):
+        worker = self.gui.DownloadWorker("", {"id": "1", "out": "unused.ipa"})
+        with patch.object(self.gui, "PROXY_MODE", "custom"), \
+                patch.object(self.gui, "PROXY_CUSTOM", "socks5://name:secret@proxy.invalid:1080"), \
+                patch.object(self.gui, "_build_opener", side_effect=AssertionError("unexpected HTTP route")) as opener, \
+                patch.object(self.gui._ENGINE_SESSION, "environment") as environment, \
+                patch.object(self.gui._ENGINE_SESSION, "clear_credentials") as clear, \
+                patch.object(self.gui._ENGINE_SESSION, "execute") as execute, \
+                patch.object(self.gui._ENGINE_SESSION, "launch") as launch:
+            with self.assertRaisesRegex(ValueError, "SOCKS"):
+                self.gui._http_get_bytes("https://example.invalid")
+            for args in (["auth", "info"], ["auth", "login", "--password", "fixture"]):
+                rc, message = self.gui.run_tool(args)
+                self.assertEqual(rc, -3)
+                self.assertIn("SOCKS", message)
+                self.assertNotIn("secret", message)
+            with self.assertRaisesRegex(ValueError, "SOCKS"):
+                worker._stream(worker.task, [])
+            for start in (opener, environment, clear, execute, launch):
+                start.assert_not_called()
+
+    def test_proxy_guard_preserves_custom_http_and_existing_auto_direct_routes(self):
+        address = "http://proxy.invalid:8080"
+        with patch.object(self.gui._ENGINE_SESSION, "environment", return_value={}) as environment, \
+                patch.object(self.gui, "PROXY_CUSTOM", address), \
+                patch.object(self.gui, "PROXY_MODE", "custom"):
+            self.assertEqual(self.gui._http_route_candidates(), [address])
+            self.gui._ipatool_env()
+            environment.assert_called_once_with(address)
+        with patch.object(self.gui._ENGINE_SESSION, "environment", return_value={}) as environment, \
+                patch.object(self.gui, "PROXY_CUSTOM", "socks5://proxy.invalid:1080"), \
+                patch.object(self.gui, "PROXY_MODE", "direct"):
+            self.assertEqual(self.gui._http_route_candidates(), [""])
+            self.gui._ipatool_env()
+            environment.assert_called_once_with("")
+        with patch.object(self.gui._ENGINE_SESSION, "environment", return_value={}) as environment, \
+                patch.object(self.gui, "PROXY_MODE", "auto"), \
+                patch.object(self.gui, "_candidate_proxies", return_value=["socks5://proxy.invalid:1080", ""]):
+            self.assertEqual(self.gui._http_route_candidates(), [""])
+            self.gui._ipatool_env(proxy="socks5://proxy.invalid:1080")
+            environment.assert_called_once_with("")
+
     def test_auto_proxy_falls_back_to_direct_without_listeners(self):
         with patch.object(self.gui, "PROXY_MODE", "auto"), patch.object(self.gui, "_local_proxy_cache", None), \
                 patch.object(self.gui, "_windows_system_proxy", return_value=""), \
