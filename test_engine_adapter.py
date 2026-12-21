@@ -18,6 +18,25 @@ from engine_adapter import EngineSession, auth_result, version_rows, redact_outp
 
 
 class AdapterTests(unittest.TestCase):
+    def test_deep_native_build_scratch_cleans_readonly_module(self):
+        import stat
+        from prepare_engine import build_workspace
+        with build_workspace() as work:
+            deep = work.joinpath(*(["module-cache-fixture"] * 12))
+            accessible = str(deep)
+            if os.name == "nt":
+                slash = chr(92)
+                prefix = slash * 2 + "?" + slash
+                if not accessible.startswith(prefix):
+                    accessible = prefix + ("UNC" + slash + accessible[2:] if accessible.startswith(slash * 2) else accessible)
+            deep = Path(accessible)
+            deep.mkdir(parents=True)
+            child = deep / "sample.txt"
+            child.write_text("fixture")
+            child.chmod(stat.S_IREAD)
+        self.assertFalse(work.exists())
+
+
     def test_cli_output_is_bounded_without_losing_final_result(self):
         with tempfile.TemporaryDirectory() as folder:
             session = EngineSession(folder)
@@ -86,7 +105,7 @@ class AdapterTests(unittest.TestCase):
         from engine_adapter import ENGINE_VERSION
         from prepare_engine import VERSION
         self.assertEqual(ENGINE_VERSION, VERSION)
-        self.assertEqual(VERSION, "2.8.1")
+        self.assertEqual(VERSION, "2.8.2")
 
     def test_modern_asset_seeds_do_not_use_legacy_framework_profile(self):
         from engine_adapter import SEED_FILES
@@ -116,6 +135,18 @@ class AdapterTests(unittest.TestCase):
             self.assertIn("准备认证", out)
             self.assertFalse(session._processes)
             session.clear_credentials()
+
+    def test_adapter_blocks_purchase_and_download_acquisition_flags(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = EngineSession(folder)
+            try:
+                for args in (["purchase"], ["download", "--purchase"], ["download", "--purchase=true"]):
+                    with self.subTest(args=args), self.assertRaisesRegex(ValueError, "official App Store"):
+                        session.command("fixture", args)
+                self.assertIn("list-versions", session.command("fixture", ["list-versions"]))
+                self.assertIn("download", session.command("fixture", ["download", "--platform", "iphone"]))
+            finally:
+                session.clear_credentials()
 
     def test_engine_archive_rejects_a_changed_checksum(self):
         from prepare_engine import unpack_verified
@@ -1194,15 +1225,28 @@ class GuiIntegrationTests(unittest.TestCase):
             self.gui.api_fetch_history_apple(123, "com.test.app", allow_auto_purchase=False)
             self.assertEqual(run.call_count, 1)
 
-    def test_free_license_retry_only_once(self):
-        responses = [(1, '{"error":"license is required"}'),
-                     (0, '{"success":true}'),
-                     (0, '{"success":true,"externalVersionIdentifiers":["100"]}')]
-        metadata = [{"external_id": "100", "version": "8.0", "date": "", "size": 0}]
-        with patch.object(self.gui, "run_tool", side_effect=responses) as run, patch.object(self.gui, "api_fetch_history_local", return_value=metadata):
-            rows = self.gui.api_fetch_history_apple(123, "com.test.app", allow_auto_purchase=True)
-        self.assertEqual([call.args[0][0] for call in run.call_args_list], ["list-versions", "purchase", "list-versions"])
-        self.assertEqual(rows[0]["version"], "8.0")
+    def test_history_failure_never_acquires_even_with_legacy_flag(self):
+        for flag in (False, True):
+            with self.subTest(legacy_flag=flag), patch.object(self.gui, "run_tool", return_value=(1, '{"error":"license is required"}')) as run, patch.object(self.gui, "api_fetch_history_local", return_value=[]):
+                self.gui.api_fetch_history_apple(123, "com.test.app", allow_auto_purchase=flag)
+                self.assertEqual([call.args[0][0] for call in run.call_args_list], ["list-versions"])
+
+    def test_download_constructs_only_no_acquire_command(self):
+        with tempfile.TemporaryDirectory() as folder:
+            q = {"id":"fixture", "out":str(Path(folder)/"target.ipa"), "bundle":"example.fixture", "app_id":1, "version_id":2}
+            w = self.gui.DownloadWorker("", q)
+            with patch.object(w,"_stream",return_value=("failed","fixture")) as run:
+                w.run()
+            args = run.call_args.args[1]
+            self.assertEqual(args[0],"download")
+            self.assertNotIn("--purchase",args)
+
+    def test_diagnostics_hide_phone_email_token_and_name(self):
+        raw = '{"email":"+1 202-555-0123","name":"Example","passwordToken":"dummy-token"} person@example.invalid 13812345678'
+        out = self.gui._log_output(raw)
+        for term in ("202-555","Example","dummy-token","person@","13812345678"):
+            self.assertNotIn(term, out)
+        self.assertIn("App Store", self.gui._friendly_auth_error("manual App Store terms review required"))
 
     def test_busy_password_submit_does_not_change_pending_credentials(self):
         self.dialog._login_busy = True

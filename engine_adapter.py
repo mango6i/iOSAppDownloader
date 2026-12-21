@@ -264,6 +264,11 @@ class EngineSession:
         return env
 
     def command(self, executable, args):
+        args = list(args)
+        # This desktop adapter never acquires a license on the user's behalf.
+        if args[:1] == ["purchase"] or (args[:1] == ["download"] and any(
+                arg == "--purchase" or arg.startswith("--purchase=") for arg in args)):
+            raise ValueError("Use the official App Store to review and obtain the license yourself.")
         return [str(executable), "--keychain-passphrase", self.passphrase, *args]
 
     def launch(self, command, **kwargs):

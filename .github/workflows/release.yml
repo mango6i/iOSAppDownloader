@@ -10,6 +10,7 @@ on:
       - engine_adapter.py
       - prepare_engine.py
       - build_engine.py
+      - consent_guard.py
       - test_engine_adapter.py
       - ios_old_app_downloader.spec
       - requirements.txt
@@ -28,6 +29,7 @@ concurrency:
 
 jobs:
   build-and-release:
+    if: github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 30
 
@@ -119,16 +121,13 @@ jobs:
             $notes = "CHANGELOG.md"
           }
 
-          gh release view $tag --repo "${{ github.repository }}" *> $null
-          if ($LASTEXITCODE -eq 0) {
-            # Updating the same version must also update its source archives.
-            gh api --method PATCH "repos/${{ github.repository }}/git/refs/tags/$tag" -f "sha=$env:GITHUB_SHA" -F force=true
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --repo "${{ github.repository }}" --title "iOSAppDownloader $tag" --notes-file $notes --latest
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release upload $tag $asset --repo "${{ github.repository }}" --clobber
-          }
-          else {
-            gh release create $tag $asset --repo "${{ github.repository }}" --target "$env:GITHUB_SHA" --title "iOSAppDownloader $tag" --notes-file $notes --latest
-          }
+          # Existing releases and tags are immutable. Never replace assets on a rerun.
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" > $null
+          $tagStatus = $LASTEXITCODE
+          if ($tagStatus -eq 0) { throw "Tag $tag already exists; keeping the published release unchanged." }
+          if ($tagStatus -ne 2) { throw "Could not verify whether tag $tag exists." }
+          # Create the tag atomically, so a concurrent tag cannot be adopted.
+          gh api --method POST "repos/${{ github.repository }}/git/refs" -f "ref=refs/tags/$tag" -f "sha=$env:GITHUB_SHA" --silent
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gh release create $tag $asset --repo "${{ github.repository }}" --verify-tag --title "iOSAppDownloader $tag" --notes-file $notes --latest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

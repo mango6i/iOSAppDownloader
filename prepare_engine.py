@@ -1,16 +1,18 @@
-"""Prepare ipatool 2.8.1 with a reproducible app-private Apple-root fix."""
+"""Prepare ipatool 2.8.2 with a reproducible app-private Apple-root fix."""
 import argparse
 import hashlib
 import io
+import os
+from contextlib import contextmanager
 from pathlib import Path
 import tarfile
 import tempfile
 
-VERSION = "2.8.1"
+VERSION = "2.8.2"
 URL = f"https://github.com/majd/ipatool/releases/download/v{VERSION}/ipatool-{VERSION}-windows-amd64.tar.gz"
-ARCHIVE_SHA256 = "a8ccd8075bc083f99caa49976997860ba5e0e3e8f76b450360cd805262542e97"
-EXE_SHA256 = "6acffaf80309ffa920ccf89d4413eba6295e397fe9c38924d1176ea0a252171a"
-UPSTREAM_EXE_SHA256 = "1c8145d4b39ff993ebce7cf832d5504ed563cc1526bb21ef5cef27d28aceb2dd"
+ARCHIVE_SHA256 = "20f7fdcb7a819ebfc16ce316ed5a92173a1da37dbaf6db561dadad1aa37b4db7"
+EXE_SHA256 = "48c9a86900d3b2d98960e588b65c4d2d7d4766a32964b6315ed91daf70d7e554"
+UPSTREAM_EXE_SHA256 = "d7c10a96197ab18bcf3ccbdebfa7621899a076d9de7aaab7a627ef4575ff639c"
 MEMBER = f"bin/ipatool-{VERSION}-windows-amd64.exe"
 
 
@@ -28,12 +30,27 @@ def unpack_verified(data):
     return binary
 
 
+@contextmanager
+def build_workspace():
+    # Go's module cache contains deep fixture paths. Use normal paths for Go
+    # but keep the extended Windows path for Python's recursive cleanup.
+    root = os.path.abspath(tempfile.gettempdir())
+    native = root
+    if os.name == "nt":
+        slash = chr(92)
+        prefix = slash * 2 + "?" + slash
+        if not root.startswith(prefix):
+            native = (prefix + "UNC" + slash + root[2:]) if root.startswith(slash * 2) else prefix + root
+    with tempfile.TemporaryDirectory(prefix="ipa-b-", dir=native) as directory:
+        yield Path(root) / Path(directory).name
+
+
 def prepare(root, archive_path=None, go=None):
     target = Path(root) / "ipatool" / "majd" / "ipatool.exe"
     if target.is_file() and hashlib.sha256(target.read_bytes()).hexdigest() == EXE_SHA256:
         return target
     from build_engine import build
-    with tempfile.TemporaryDirectory(prefix="iosapp-engine-build-") as workspace:
+    with build_workspace() as workspace:
         built = build(root, workspace, source_archive=archive_path, go=go)
         binary = built.read_bytes()
     actual_digest = hashlib.sha256(binary).hexdigest()

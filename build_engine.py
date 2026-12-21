@@ -1,4 +1,4 @@
-"""Reproduce ipatool 2.8.1 with the app-private pinned Apple-root fix.
+"""Reproduce ipatool 2.8.2 with the app-private pinned Apple-root fix.
 
 Build-time only: users of the packaged app do not need Go, Python, or a
 certificate-store change. No authentication protocol is reimplemented here.
@@ -12,8 +12,8 @@ import tarfile
 import urllib.request
 import zipfile
 
-SOURCE_URL = "https://codeload.github.com/majd/ipatool/tar.gz/refs/tags/v2.8.1"
-SOURCE_SHA256 = "88704a28231ac0019016c1900edebc9dea0cf14de4e5bc90aa96fd594925bdc0"
+SOURCE_URL = "https://codeload.github.com/majd/ipatool/tar.gz/refs/tags/v2.8.2"
+SOURCE_SHA256 = "7c560dc530f3c3308d09383ea7227fbed426c99db8e3c6c6420d00b08042240b"
 GO_VERSION = "go1.27.4"
 GO_ARCHIVE = GO_VERSION + ".windows-amd64.zip"
 GO_SHA256 = "178ab98950ac69ab25069307dc6ade79f3816e414cce95b4da166a115cde1e7e"
@@ -41,7 +41,7 @@ def download_verified(url, target, digest, size_limit):
         raise ValueError("Build archive checksum mismatch")
 
 
-def build(root, work, source_archive=None, go=None):
+def stage_source(root, work, source_archive=None):
     root, work = Path(root).resolve(), Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     archive_path = Path(source_archive) if source_archive else work / "upstream.tar.gz"
@@ -56,7 +56,7 @@ def build(root, work, source_archive=None, go=None):
             if not destination.is_relative_to(work) or not (member.isfile() or member.isdir()):
                 raise ValueError("Unexpected source archive entry")
         archive.extractall(work, filter="data")
-    source = work / "ipatool-2.8.1"
+    source = work / "ipatool-2.8.2"
     for name in ("http_client.go", "http_client_compat_test.go"):
         copy_build_text(root / "ipatool" / "compat" / name, source / "internal" / "storeauth" / name)
     for name in ("storefronts.json", "storefront_compat.go", "storefront_compat_test.go"):
@@ -80,6 +80,15 @@ def build(root, work, source_archive=None, go=None):
         if text.count(before) != expected:
             raise ValueError("Pinned upstream integration anchor changed: " + name)
         path.write_text(text.replace(before, after), encoding="utf-8", newline="\n")
+    from consent_guard import harden_engine
+    harden_engine(source)
+    copy_build_text(root / "ipatool" / "compat" / "consent_guard_test.go", source / "pkg" / "appstore" / "consent_guard_test.go")
+    return source
+
+
+def build(root, work, source_archive=None, go=None):
+    root, work = Path(root).resolve(), Path(work).resolve()
+    source = stage_source(root, work, source_archive)
     selected = str(go or shutil.which("go") or "")
     if not selected or subprocess.check_output([selected, "version"], text=True).strip() != "go version " + GO_VERSION + " windows/amd64":
         if go:
@@ -108,10 +117,10 @@ def _compile(go, source, work, env):
     # Upstream source archives intentionally omit generated test mocks.
     subprocess.run([go, "generate", "./pkg/..."], cwd=source, env=env, check=True, timeout=600)
     subprocess.run([go, "test", "./pkg/appstore", "-run",
-                    "TestKnownStorefrontsWorkOffline|TestProductionStorefrontSeedAndUnknownRegion", "-v"],
+                    "TestKnownStorefrontsWorkOffline|TestProductionStorefrontSeedAndUnknownRegion|TestManualTerms", "-v"],
                    cwd=source, env=env, check=True, timeout=600)
     target = work / "ipatool-compatible.exe"
     subprocess.run([go, "build", "-trimpath", "-buildvcs=false", "-ldflags",
-                    "-s -w -buildid= -X github.com/majd/ipatool/v2/cmd.version=2.8.1",
+                    "-s -w -buildid= -X github.com/majd/ipatool/v2/cmd.version=2.8.2",
                     "-o", str(target), "."], cwd=source, env=env, check=True, timeout=600)
     return target

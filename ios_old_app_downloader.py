@@ -66,7 +66,7 @@ except Exception as _e:
                     "当前缺少 PyQt6 依赖。\n\n"
                     "你运行的是源码文件，请先安装依赖：\npip install PyQt6\n\n"
                     "如果你想要无需安装的版本，请使用打包好的 "
-                    "iOSAppDownloader_v1.0.9.exe。\n\n原始错误：%s" % _e)
+                    "iOSAppDownloader_v1.0.10.exe。\n\n原始错误：%s" % _e)
     sys.exit(1)
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -116,7 +116,7 @@ _ICON_CACHE_BYTE_LIMIT = 16 * 1024 * 1024
 
 def _diagnostic(event, detail=""):
     try:
-        safe = re.sub(r"[\w.+-]+@[\w.-]+", "***", _redact_engine_output(str(detail or "")))
+        safe = _log_output(str(detail or ""))
         safe = re.sub(r'("(?:password|password_token)"\s*:\s*)"(?:[^"\\]|\\.)*"',
                       r'\1"***"', safe, flags=re.IGNORECASE)
         with _DIAGNOSTIC_LOCK:
@@ -171,8 +171,14 @@ def _default_download_dir():
     except Exception:
         pass
     return os.path.join(os.path.expanduser("~"), "Desktop")
-IPAS_DIR = _default_download_dir()
-os.makedirs(IPAS_DIR, exist_ok=True)
+# Packaged validation never enumerates or creates the user's download directory.
+if "--self-test" in sys.argv:
+    import tempfile as _tempfile
+    _selftest_downloads = _tempfile.TemporaryDirectory(prefix="iosapp-selftest-")
+    IPAS_DIR = _selftest_downloads.name
+else:
+    IPAS_DIR = _default_download_dir()
+    os.makedirs(IPAS_DIR, exist_ok=True)
 
 PROXY_MODE = "auto"
 PROXY_CUSTOM = ""
@@ -195,7 +201,7 @@ def _normalize_2fa_code(value):
 # ─────────────────────────────────────────────
 LANGUAGE_MODE = "auto"  # auto: 跟随 Windows 系统语言；zh: 中文；en: English
 STARTUP_REPO_URL = "https://github.com/mango6i/iOSAppDownloader"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 
 TRANSLATIONS = {
     "zh": {
@@ -2279,37 +2285,7 @@ def api_fetch_history_apple(app_id, bundle_identifier="", allow_auto_purchase=Fa
     rc, out = run_tool(version_args, timeout=90, cancel=cancel)
     _check_request_cancelled(cancel)
 
-    # Apple only exposes the official song/version list after the signed-in
-    # account has obtained a license for the app.  For a free app that has
-    # never been acquired, ipatool-rs reports ``empty songList``.  Obtain the
-    # free license once, then retry the exact same query.  Never do this for a
-    # paid app and never loop when Apple keeps returning an empty list.
-    if (rc != 0 and _is_empty_song_list_response(out) and bundle_identifier
-            and allow_auto_purchase):
-        _diagnostic("history_license_acquire", "bundle=%s" % bundle_identifier)
-        purchase_args = [
-            "purchase", "--bundle-identifier", bundle_identifier,
-            "--format", "json", "--non-interactive",
-        ]
-        purchase_rc, purchase_out = run_tool(purchase_args, timeout=90, cancel=cancel)
-        _check_request_cancelled(cancel)
-        _diagnostic("history_license_result", "rc=%s bundle=%s" % (
-            purchase_rc, bundle_identifier))
-        retry_rc, retry_out = run_tool(version_args, timeout=90, cancel=cancel)
-        _check_request_cancelled(cancel)
-        if retry_rc == 0:
-            rc, out = retry_rc, retry_out
-        elif _is_empty_song_list_response(retry_out):
-            return _fetch_history_local_fallback(app_id, cancel=cancel)
-        else:
-            detail = _friendly_auth_error(retry_out)
-            if purchase_rc != 0:
-                purchase_detail = _friendly_auth_error(purchase_out)
-                if purchase_detail and purchase_detail != detail:
-                    detail = "%s\n%s" % (purchase_detail, detail)
-            raise RuntimeError(localized(
-                "已尝试为该免费应用获取许可，但 Apple 仍未返回官方版本列表。请确认 Apple ID 的商店区域与当前搜索区域一致；也可暂时使用‘免登录查询’。\n%s",
-                "The app tried to obtain the free license, but Apple still did not return an official version list. Make sure the Apple ID storefront matches the selected search region, or use Login-free lookup.\n%s") % detail)
+    # Browsing is read-only, regardless of a free or unknown price.
     if rc != 0:
         if _is_empty_song_list_response(out):
             return _fetch_history_local_fallback(app_id, cancel=cancel)
@@ -2847,7 +2823,7 @@ def _is_retryable_login_error(out):
 
 
 def _friendly_auth_error(out):
-    text = _redact_engine_output((out or "").strip())
+    text = _log_output((out or "").strip())
     messages = []
     for record in _json_records(text):
         if isinstance(record, dict):
@@ -2858,6 +2834,8 @@ def _friendly_auth_error(out):
                 messages.append(value)
     detail = "\n".join(messages)[-1600:] if messages else text[-1600:]
     low = detail.lower()
+    if "manual app store terms review required" in low:
+        return localized("需本人到苹果官方 App Store 阅读并决定是否接受条款，本工具没有代为同意。", "Review the terms yourself in the official App Store. This tool has not accepted them.")
     if "download apple root" in low:
         return localized(
             "准备认证失败：Apple 官方根证书下载未完成，尚未完成账号密码验证。\n"
@@ -2889,6 +2867,14 @@ def _is_transient_apple_edge_error(out):
         "invalid type: string \"<html>\"",
         "expected a map",
         "something went wrong"))
+
+
+def _log_output(out, secrets=()):
+    # Sanitize logs only: structured account data is not a diagnostic.
+    value = _redact_engine_output(out, secrets)
+    value = re.sub(r'("(?:email|accountName|appleId|phone(?:Number)?|name)"\s*:\s*)"(?:(?:[^"\\])|(?:\\.))*"', r'\1"***"', value, flags=re.I)
+    value = re.sub(r"[\w.+-]+@[\w.-]+", "***", value)
+    return re.sub(r"(?<![\w])\+?\d[\d .()-]{5,}\d(?![\w])", "***", value)
 
 
 def _redact_engine_output(out, secrets=()):
@@ -2962,7 +2948,7 @@ def run_tool(args, timeout=120, proxy=None, cancel=None, progress=None):
                 execute_args = (command, env, min(budget, remaining), cancel)
                 if progress:
                     def report(line):
-                        progress(_redact_engine_output(line, secrets))
+                        progress(_log_output(line, secrets))
                     rc, out = _ENGINE_SESSION.execute(*execute_args, on_output=report)
                 else:
                     rc, out = _ENGINE_SESSION.execute(*execute_args)
@@ -3205,7 +3191,6 @@ class DownloadWorker(QThread):
                 "--external-version-id", str(q["version_id"]),
                 "--platform", "iphone",
                 "--output", q["out"],
-                "--purchase",
                 "--format", "json",
                 "--non-interactive",
             ]
@@ -3287,7 +3272,7 @@ class DownloadWorker(QThread):
         monitor.start()
         try:
             for raw in iter(lambda: proc.stdout.readline(65536), ""):
-                piece = _redact_engine_output(raw.strip())
+                piece = _log_output(raw.strip())
                 if piece:
                     self._last_activity = time.monotonic()
                     output_lines.append(piece)
@@ -3334,7 +3319,12 @@ class DownloadWorker(QThread):
 
         combined = "\n".join(output_lines)
         low = combined.lower()
-        if "os error 112" in low or "存储空间不足" in combined or "磁盘空间不足" in combined:
+        if "manual app store terms review required" in low:
+            reason = _friendly_auth_error(combined)
+        elif "license is required" in low or "license required" in low:
+            reason = localized("此账号尚无该应用的许可。请在官方 App Store 自行决定是否获取，再返回重试。本工具不会代领许可或同意条款。",
+                               "This account does not own the app. Open the official App Store to review and obtain it yourself, then retry. No license or terms were accepted by this tool.")
+        elif "os error 112" in low or "存储空间不足" in combined or "磁盘空间不足" in combined:
             reason = localized("磁盘空间不足，未能写完 IPA。请更换下载目录或释放空间后继续。",
                                "There is not enough disk space to finish the IPA. Change the download folder or free space, then retry.")
         elif self._action == "timeout":
@@ -4214,7 +4204,7 @@ class TransparentMacWindow(QMainWindow):
         worker = HistoryWorker(
             app["track_id"], self.history_mode,
             bundle_identifier=app.get("bundle_id", ""),
-            allow_auto_purchase=bool(app.get("is_free")),
+            allow_auto_purchase=False,
         )
         self.worker = worker
         self._track_content_worker(worker)
