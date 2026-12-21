@@ -11,7 +11,7 @@ Tabs:
 Window frame is adapted from the desktop "IP Batch Converter" tool.
 """
 import sys, os, json, time, subprocess, io, re, base64, shutil, threading, ctypes, socket, ssl, atexit, html, unicodedata
-import zipfile, plistlib, urllib.parse, urllib.request, urllib.error
+import math, zipfile, plistlib, urllib.parse, urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from ctypes import windll
@@ -66,7 +66,7 @@ except Exception as _e:
                     "当前缺少 PyQt6 依赖。\n\n"
                     "你运行的是源码文件，请先安装依赖：\npip install PyQt6\n\n"
                     "如果你想要无需安装的版本，请使用打包好的 "
-                    "iOSAppDownloader_v1.0.9.exe。\n\n原始错误：%s" % _e)
+                    "iOSAppDownloader_v1.0.10.exe。\n\n原始错误：%s" % _e)
     sys.exit(1)
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -116,7 +116,7 @@ _ICON_CACHE_BYTE_LIMIT = 16 * 1024 * 1024
 
 def _diagnostic(event, detail=""):
     try:
-        safe = re.sub(r"[\w.+-]+@[\w.-]+", "***", _redact_engine_output(str(detail or "")))
+        safe = _log_output(str(detail or ""))
         safe = re.sub(r'("(?:password|password_token)"\s*:\s*)"(?:[^"\\]|\\.)*"',
                       r'\1"***"', safe, flags=re.IGNORECASE)
         with _DIAGNOSTIC_LOCK:
@@ -171,8 +171,14 @@ def _default_download_dir():
     except Exception:
         pass
     return os.path.join(os.path.expanduser("~"), "Desktop")
-IPAS_DIR = _default_download_dir()
-os.makedirs(IPAS_DIR, exist_ok=True)
+# Packaged validation never enumerates or creates the user's download directory.
+if "--self-test" in sys.argv:
+    import tempfile as _tempfile
+    _selftest_downloads = _tempfile.TemporaryDirectory(prefix="iosapp-selftest-")
+    IPAS_DIR = _selftest_downloads.name
+else:
+    IPAS_DIR = _default_download_dir()
+    os.makedirs(IPAS_DIR, exist_ok=True)
 
 PROXY_MODE = "auto"
 PROXY_CUSTOM = ""
@@ -195,7 +201,7 @@ def _normalize_2fa_code(value):
 # ─────────────────────────────────────────────
 LANGUAGE_MODE = "auto"  # auto: 跟随 Windows 系统语言；zh: 中文；en: English
 STARTUP_REPO_URL = "https://github.com/mango6i/iOSAppDownloader"
-APP_VERSION = "1.0.9"
+APP_VERSION = "1.0.10"
 
 TRANSLATIONS = {
     "zh": {
@@ -1918,6 +1924,7 @@ import urllib.request, urllib.parse
 
 def _http_route_candidates():
     """"""
+    _check_custom_http_proxy()
     try:
         values = _candidate_proxies()
     except Exception:
@@ -2108,6 +2115,15 @@ def format_duration(seconds):
         return "%02d:%02d:%02d" % (hours, minutes, seconds)
     return "%02d:%02d" % (minutes, seconds)
 
+
+def _catalog_integer(value):
+    """Accept bounded JSON integers or ASCII decimal strings, never truncate IDs."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    # bool is an int subclass. Reject it, fractions, and values too large for Qt.
+    return value if type(value) is int and 0 < value < 2**63 else 0
+
+
 def api_search_apps(keyword, country="cn", limit=50, cancel=None):
     """"""
     query = urllib.parse.urlencode({
@@ -2118,32 +2134,58 @@ def api_search_apps(keyword, country="cn", limit=50, cancel=None):
     })
     url = "https://itunes.apple.com/search?%s" % query
     d = _http_get_json(url, timeout=18, cancel=cancel)
+    rows = d.get("results") if isinstance(d, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError(localized("Apple 返回的应用搜索数据格式无效。",
+                                   "Apple returned an invalid app search response."))
     out = []
-    for r in d.get("results", []):
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        track_id = _catalog_integer(r.get("trackId"))
+        if not track_id:
+            continue
+
+        def text(key):
+            value = r.get(key)
+            return value if isinstance(value, str) else ""
+
+        try:
+            rating = float(r.get("averageUserRating") or 0)
+            if not math.isfinite(rating) or not 0 <= rating <= 5:
+                rating = 0
+        except (TypeError, ValueError, OverflowError):
+            rating = 0
         raw_price = r.get("price")
         try:
-            is_free = raw_price is not None and float(raw_price) == 0
-        except (TypeError, ValueError):
-            is_free = False
+            numeric_price = float(raw_price) if not isinstance(raw_price, bool) else -1
+        except (TypeError, ValueError, OverflowError):
+            numeric_price = -1
+        price = text("formattedPrice")
+        if not price:
+            if not math.isfinite(numeric_price) or numeric_price < 0:
+                price = tr("not_available")
+            else:
+                price = tr("free") if numeric_price == 0 else str(raw_price)
+        genres = r.get("genres")
         out.append({
-            "track_name": r.get("trackName", ""),
-            "bundle_id": r.get("bundleId", ""),
-            "track_id": r.get("trackId", 0),
-            "version": r.get("version", ""),
-            "icon_100": r.get("artworkUrl100", ""),
-            "icon_512": r.get("artworkUrl512", "") or r.get("artworkUrl100", ""),
-            "size": r.get("fileSizeBytes", 0),
-            "seller": r.get("sellerName", ""),
-            "rating": r.get("averageUserRating", 0),
-            "rating_count": r.get("userRatingCount", 0),
-            "track_view_url": r.get("trackViewUrl", ""),
-            "price": r.get("formattedPrice", "") or
-                     (tr("free") if not r.get("price") else str(r.get("price"))),
-            "is_free": is_free,
-            "genres": ", ".join(r.get("genres", []) or []),
-            "description": (r.get("description", "") or "").replace("\n", " ").strip(),
-            "release_date": (r.get("currentVersionReleaseDate", "") or "")[:19].replace("T", " "),
-            "min_os": r.get("minimumOsVersion", ""),
+            "track_name": text("trackName"),
+            "bundle_id": text("bundleId"),
+            "track_id": track_id,
+            "version": text("version"),
+            "icon_100": text("artworkUrl100"),
+            "icon_512": text("artworkUrl512") or text("artworkUrl100"),
+            "size": _catalog_integer(r.get("fileSizeBytes")),
+            "seller": text("sellerName"),
+            "rating": rating,
+            "rating_count": _catalog_integer(r.get("userRatingCount")),
+            "track_view_url": text("trackViewUrl"),
+            "price": price,
+            "is_free": numeric_price == 0,
+            "genres": ", ".join(g for g in genres if isinstance(g, str)) if isinstance(genres, list) else "",
+            "description": text("description").replace("\n", " ").strip(),
+            "release_date": text("currentVersionReleaseDate")[:19].replace("T", " "),
+            "min_os": text("minimumOsVersion"),
         })
     return out
 
@@ -2187,15 +2229,12 @@ def api_fetch_history_local(app_id, cancel=None):
             if identifier in seen:
                 continue
             seen.add(identifier)
-            try:
-                size = max(0, int(it.get("size") or 0))
-            except (ValueError, TypeError, OverflowError):
-                size = 0
+            date = it.get("created_at")
             out.append({
                 "version": str(bv),
                 "external_id": identifier,
-                "date": (it.get("created_at", "") or "")[:19].replace("T", " "),
-                "size": size,
+                "date": date[:19].replace("T", " ") if isinstance(date, str) else "",
+                "size": _catalog_integer(it.get("size")),
             })
         try:
             total = int(d.get("total") or 0)
@@ -2246,37 +2285,7 @@ def api_fetch_history_apple(app_id, bundle_identifier="", allow_auto_purchase=Fa
     rc, out = run_tool(version_args, timeout=90, cancel=cancel)
     _check_request_cancelled(cancel)
 
-    # Apple only exposes the official song/version list after the signed-in
-    # account has obtained a license for the app.  For a free app that has
-    # never been acquired, ipatool-rs reports ``empty songList``.  Obtain the
-    # free license once, then retry the exact same query.  Never do this for a
-    # paid app and never loop when Apple keeps returning an empty list.
-    if (rc != 0 and _is_empty_song_list_response(out) and bundle_identifier
-            and allow_auto_purchase):
-        _diagnostic("history_license_acquire", "bundle=%s" % bundle_identifier)
-        purchase_args = [
-            "purchase", "--bundle-identifier", bundle_identifier,
-            "--format", "json", "--non-interactive",
-        ]
-        purchase_rc, purchase_out = run_tool(purchase_args, timeout=90, cancel=cancel)
-        _check_request_cancelled(cancel)
-        _diagnostic("history_license_result", "rc=%s bundle=%s" % (
-            purchase_rc, bundle_identifier))
-        retry_rc, retry_out = run_tool(version_args, timeout=90, cancel=cancel)
-        _check_request_cancelled(cancel)
-        if retry_rc == 0:
-            rc, out = retry_rc, retry_out
-        elif _is_empty_song_list_response(retry_out):
-            return _fetch_history_local_fallback(app_id, cancel=cancel)
-        else:
-            detail = _friendly_auth_error(retry_out)
-            if purchase_rc != 0:
-                purchase_detail = _friendly_auth_error(purchase_out)
-                if purchase_detail and purchase_detail != detail:
-                    detail = "%s\n%s" % (purchase_detail, detail)
-            raise RuntimeError(localized(
-                "已尝试为该免费应用获取许可，但 Apple 仍未返回官方版本列表。请确认 Apple ID 的商店区域与当前搜索区域一致；也可暂时使用‘免登录查询’。\n%s",
-                "The app tried to obtain the free license, but Apple still did not return an official version list. Make sure the Apple ID storefront matches the selected search region, or use Login-free lookup.\n%s") % detail)
+    # Browsing is read-only, regardless of a free or unknown price.
     if rc != 0:
         if _is_empty_song_list_response(out):
             return _fetch_history_local_fallback(app_id, cancel=cancel)
@@ -2384,6 +2393,15 @@ def _normalize_proxy(value):
     if not value:
         return ""
     return value if "://" in value else "http://" + value
+
+
+def _check_custom_http_proxy():
+    # Unsupported proxy schemes must not turn an explicit user choice into a
+    # direct request. Automatic mode keeps its existing route fallback policy.
+    if PROXY_MODE == "custom" and _normalize_proxy(PROXY_CUSTOM).lower().startswith("socks"):
+        raise ValueError(localized(
+            "搜索和下载组件不支持自定义 SOCKS 代理。请改用 HTTP(S) 代理；没有改用直连。",
+            "Search and the download component do not support a custom SOCKS proxy. Use an HTTP(S) proxy. No direct connection was attempted."))
 
 
 def _http_proxy_for_ipatool(proxy_url):
@@ -2774,6 +2792,7 @@ atexit.register(_shutdown_engine)
 
 
 def _ipatool_env(for_login=False, use_proxy=True, proxy=None):
+    _check_custom_http_proxy()
     if proxy is None:
         proxy = _resolve_proxy(use_proxy)
     return _ENGINE_SESSION.environment(_http_proxy_for_ipatool(proxy))
@@ -2804,7 +2823,7 @@ def _is_retryable_login_error(out):
 
 
 def _friendly_auth_error(out):
-    text = _redact_engine_output((out or "").strip())
+    text = _log_output((out or "").strip())
     messages = []
     for record in _json_records(text):
         if isinstance(record, dict):
@@ -2815,6 +2834,8 @@ def _friendly_auth_error(out):
                 messages.append(value)
     detail = "\n".join(messages)[-1600:] if messages else text[-1600:]
     low = detail.lower()
+    if "manual app store terms review required" in low:
+        return localized("需本人到苹果官方 App Store 阅读并决定是否接受条款，本工具没有代为同意。", "Review the terms yourself in the official App Store. This tool has not accepted them.")
     if "download apple root" in low:
         return localized(
             "准备认证失败：Apple 官方根证书下载未完成，尚未完成账号密码验证。\n"
@@ -2848,6 +2869,14 @@ def _is_transient_apple_edge_error(out):
         "something went wrong"))
 
 
+def _log_output(out, secrets=()):
+    # Sanitize logs only: structured account data is not a diagnostic.
+    value = _redact_engine_output(out, secrets)
+    value = re.sub(r'("(?:email|accountName|appleId|phone(?:Number)?|name)"\s*:\s*)"(?:(?:[^"\\])|(?:\\.))*"', r'\1"***"', value, flags=re.I)
+    value = re.sub(r"[\w.+-]+@[\w.-]+", "***", value)
+    return re.sub(r"(?<![\w])\+?\d[\d .()-]{5,}\d(?![\w])", "***", value)
+
+
 def _redact_engine_output(out, secrets=()):
     return _engine_redact_output(out, secrets)
 
@@ -2855,6 +2884,10 @@ def _redact_engine_output(out, secrets=()):
 def run_tool(args, timeout=120, proxy=None, cancel=None, progress=None):
     if not IPATOOL_PATH or not os.path.exists(IPATOOL_PATH):
         return -1, "ipatool.exe not found"
+    try:
+        _check_custom_http_proxy()
+    except ValueError as exc:
+        return -3, str(exc)
     args = list(args)
     command = _ipatool_command(args)
     is_login = args[:2] == ["auth", "login"]
@@ -2915,7 +2948,7 @@ def run_tool(args, timeout=120, proxy=None, cancel=None, progress=None):
                 execute_args = (command, env, min(budget, remaining), cancel)
                 if progress:
                     def report(line):
-                        progress(_redact_engine_output(line, secrets))
+                        progress(_log_output(line, secrets))
                     rc, out = _ENGINE_SESSION.execute(*execute_args, on_output=report)
                 else:
                     rc, out = _ENGINE_SESSION.execute(*execute_args)
@@ -3158,7 +3191,6 @@ class DownloadWorker(QThread):
                 "--external-version-id", str(q["version_id"]),
                 "--platform", "iphone",
                 "--output", q["out"],
-                "--purchase",
                 "--format", "json",
                 "--non-interactive",
             ]
@@ -3240,7 +3272,7 @@ class DownloadWorker(QThread):
         monitor.start()
         try:
             for raw in iter(lambda: proc.stdout.readline(65536), ""):
-                piece = _redact_engine_output(raw.strip())
+                piece = _log_output(raw.strip())
                 if piece:
                     self._last_activity = time.monotonic()
                     output_lines.append(piece)
@@ -3287,7 +3319,12 @@ class DownloadWorker(QThread):
 
         combined = "\n".join(output_lines)
         low = combined.lower()
-        if "os error 112" in low or "存储空间不足" in combined or "磁盘空间不足" in combined:
+        if "manual app store terms review required" in low:
+            reason = _friendly_auth_error(combined)
+        elif "license is required" in low or "license required" in low:
+            reason = localized("此账号尚无该应用的许可。请在官方 App Store 自行决定是否获取，再返回重试。本工具不会代领许可或同意条款。",
+                               "This account does not own the app. Open the official App Store to review and obtain it yourself, then retry. No license or terms were accepted by this tool.")
+        elif "os error 112" in low or "存储空间不足" in combined or "磁盘空间不足" in combined:
             reason = localized("磁盘空间不足，未能写完 IPA。请更换下载目录或释放空间后继续。",
                                "There is not enough disk space to finish the IPA. Change the download folder or free space, then retry.")
         elif self._action == "timeout":
@@ -3956,7 +3993,7 @@ class TransparentMacWindow(QMainWindow):
             rating_txt = tr("no_rating")
         meta_parts = [
             rating_txt,
-            tr("price") % (a.get("price") or tr("free")),
+            tr("price") % (a.get("price") or tr("not_available")),
             tr("version_value") % (a.get("version") or tr("not_available")),
             "%s %s" % (tr("size"), format_size(a.get("size"))),
         ]
@@ -4167,7 +4204,7 @@ class TransparentMacWindow(QMainWindow):
         worker = HistoryWorker(
             app["track_id"], self.history_mode,
             bundle_identifier=app.get("bundle_id", ""),
-            allow_auto_purchase=bool(app.get("is_free")),
+            allow_auto_purchase=False,
         )
         self.worker = worker
         self._track_content_worker(worker)
@@ -4386,7 +4423,8 @@ class TransparentMacWindow(QMainWindow):
             task["status"] = result.get("status") or ("completed" if result.get("ok") else "failed")
             task["error"] = result.get("reason") or ""
             task["speed"] = 0.0
-            if task.pop("_resume_when_done", False) and not task.get("_remove_when_done"):
+            resume = task.pop("_resume_when_done", False)
+            if resume and task["status"] != "completed" and not task.get("_remove_when_done"):
                 task["status"] = "queued"
         self._update_download_queue_row(task_id)
         QTimer.singleShot(80, lambda tid=task_id, w=worker: self._finalize_download_worker(tid, w))
@@ -4395,16 +4433,23 @@ class TransparentMacWindow(QMainWindow):
         if worker.isRunning():
             QTimer.singleShot(80, lambda tid=task_id, w=worker: self._finalize_download_worker(tid, w))
             return
-        if self._download_workers.get(task_id) is worker:
-            self._download_workers.pop(task_id, None)
+        is_current = self._download_workers.get(task_id) is worker
+        if is_current:
+            self._download_workers.pop(task_id)
         worker.deleteLater()
-        if getattr(self, "_closing", False):
+        if not is_current:
             return
         task = next((q for q in self.download_queue if q["id"] == task_id), None)
         if task and task.pop("_remove_when_done", False):
+            # Honor the requested queue deletion only once the engine has
+            # stopped writing; never remove the final .ipa from this action.
+            self._remove_partial_files(task)
             self.download_queue = [q for q in self.download_queue if q["id"] != task_id]
             self._download_session_ids.discard(task_id)
-            self._refresh_download_queue()
+            if not getattr(self, "_closing", False):
+                self._refresh_download_queue()
+        if getattr(self, "_closing", False):
+            return
         if hasattr(self, "_refresh_install_list"):
             self._refresh_install_list()
         self._launch_pending_downloads(getattr(self, "_download_email", ""))
@@ -5053,15 +5098,46 @@ class TransparentMacWindow(QMainWindow):
             MacStyleMessageBox(self, title=tr("copied_title"),
                                message=tr("path_copied") % path, icon_type="success").exec()
         elif chosen == act_del:
-            dlg = MacStyleMessageBox(self, title=localized("确认删除", "Confirm deletion"),
-                                     message=tr("confirm_delete_one") % os.path.basename(path),
-                                     icon_type="question", buttons=[tr("ok"), tr("cancel")])
-            if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._install_delete_one(path)
+
+    def _confirm_package_delete(self, paths, title, message):
+        # Qt can start AND finish a queued download during the modal dialog.
+        # Validate the whole set before deleting even the first unchanged file.
+        def snapshot():
+            entries = []
+            for path in paths:
                 try:
-                    os.remove(path)
-                    self._refresh_install_list()
-                except Exception as e:
-                    MacStyleMessageBox(self, title=tr("delete_failed"), message=str(e), icon_type="warning").exec()
+                    info = os.lstat(path)
+                except OSError:
+                    return None
+                entries.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+            return entries
+
+        if self._package_paths_in_use(paths):
+            return False
+        before = snapshot()
+        if before is not None:
+            dlg = MacStyleMessageBox(self, title=title, message=message,
+                                     icon_type="question", buttons=[tr("ok"), tr("cancel")])
+            if dlg.exec() != QDialog.DialogCode.Accepted or self._package_paths_in_use(paths):
+                return False
+            if snapshot() == before:
+                return True
+        MacStyleMessageBox(self, title=tr("delete_failed"), message=localized(
+            "安装包已更改或无法读取，未删除任何文件。请重新选择后再试。",
+            "A package changed or could not be read. No files were deleted. Select the packages again."),
+            icon_type="warning").exec()
+        return False
+
+    def _install_delete_one(self, path):
+        if not self._confirm_package_delete([path], localized("确认删除", "Confirm deletion"),
+                                            tr("confirm_delete_one") % os.path.basename(path)):
+            return
+        try:
+            os.remove(path)
+            self._refresh_install_list()
+        except OSError as e:
+            MacStyleMessageBox(self, title=tr("delete_failed"), message=str(e), icon_type="warning").exec()
 
     def _install_open_folder(self, item):
         path = item.data(Qt.ItemDataRole.UserRole) if item else None
@@ -5096,13 +5172,9 @@ class TransparentMacWindow(QMainWindow):
             MacStyleMessageBox(self, title=tr("choose_app_title"), message=tr("select_packages"),
                                icon_type="info").exec()
             return
-        if self._package_paths_in_use(paths):
-            return
         names = "\n".join(os.path.basename(p) for p in paths)
-        dlg = MacStyleMessageBox(self, title=localized("确认删除", "Confirm deletion"),
-                                 message=tr("confirm_delete_many") % (len(paths), names),
-                                 icon_type="question", buttons=[tr("ok"), tr("cancel")])
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if not self._confirm_package_delete(paths, localized("确认删除", "Confirm deletion"),
+                                            tr("confirm_delete_many") % (len(paths), names)):
             return
         failed = []
         for p in paths:
@@ -5125,16 +5197,12 @@ class TransparentMacWindow(QMainWindow):
             return
         files = [os.path.join(IPAS_DIR, f) for f in os.listdir(IPAS_DIR)
                  if f.lower().endswith(".ipa") and os.path.isfile(os.path.join(IPAS_DIR, f))]
-        if self._package_paths_in_use(files):
-            return
         if not files:
             MacStyleMessageBox(self, title=tr("choose_app_title"), message=tr("nothing_to_clear"),
                                icon_type="info").exec()
             return
-        dlg = MacStyleMessageBox(self, title=localized("确认清空", "Confirm clear"),
-                                 message=tr("confirm_clear") % (len(files), IPAS_DIR),
-                                 icon_type="question", buttons=[tr("ok"), tr("cancel")])
-        if dlg.exec() != QDialog.DialogCode.Accepted:
+        if not self._confirm_package_delete(files, localized("确认清空", "Confirm clear"),
+                                            tr("confirm_clear") % (len(files), IPAS_DIR)):
             return
         failed = 0
         for p in files:

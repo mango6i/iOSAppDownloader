@@ -61,7 +61,7 @@ VSVersionInfo(
 
 datas = [
     (str(ROOT / 'appstore.ico'), '.'),
-    # Pin the reproducible 2.8.1 build with the private Apple-root fix.
+    # Pin the candidate 2.8.2 build with the private Apple-root fix.
     (str(ROOT / 'ipatool' / 'majd' / 'ipatool.exe'), 'ipatool/majd'),
     (str(ROOT / 'ipatool' / 'majd' / 'LICENSE'), 'licenses/ipatool'),
     (str(ROOT / 'ipatool' / 'majd' / 'README.md'), 'licenses/ipatool'),

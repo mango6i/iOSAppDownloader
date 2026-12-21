@@ -1,20 +1,20 @@
-# Bundled ipatool 2.8.1 compatibility build
+# ipatool 2.8.2 Windows compatibility build
 
 - Project: https://github.com/majd/ipatool
-- Base version: v2.8.1, Windows AMD64, MIT license (see LICENSE).
-- Release: https://github.com/majd/ipatool/releases/tag/v2.8.1
-- Download: https://github.com/majd/ipatool/releases/download/v2.8.1/ipatool-2.8.1-windows-amd64.tar.gz
-- Archive SHA-256: `a8ccd8075bc083f99caa49976997860ba5e0e3e8f76b450360cd805262542e97`
-- Executable SHA-256: `1c8145d4b39ff993ebce7cf832d5504ed563cc1526bb21ef5cef27d28aceb2dd`
-- Compatible build SHA-256: `6acffaf80309ffa920ccf89d4413eba6295e397fe9c38924d1176ea0a252171a`
+- Base version: v2.8.2, Windows AMD64, MIT license (see LICENSE).
+- Release: https://github.com/majd/ipatool/releases/tag/v2.8.2
+- Download: https://github.com/majd/ipatool/releases/download/v2.8.2/ipatool-2.8.2-windows-amd64.tar.gz
+- Archive SHA-256: `20f7fdcb7a819ebfc16ce316ed5a92173a1da37dbaf6db561dadad1aa37b4db7`
+- Executable SHA-256: `d7c10a96197ab18bcf3ccbdebfa7621899a076d9de7aaab7a627ef4575ff639c`
+- Pinned Windows AMD64 compatible engine SHA-256: `48c9a86900d3b2d98960e588b65c4d2d7d4766a32964b6315ed91daf70d7e554`
 
 The official binary above is a reference, not the bundled executable. The
-bundled executable is built from the pinned official v2.8.1 source archive
-(SHA-256 `88704a28231ac0019016c1900edebc9dea0cf14de4e5bc90aa96fd594925bdc0`)
+bundled executable is built from the pinned official v2.8.2 source archive
+(SHA-256 `7c560dc530f3c3308d09383ea7227fbed426c99db8e3c6c6420d00b08042240b`)
 with the private-root replacement `ipatool/compat/http_client.go`, a bundled
 134-region storefront baseline and two exact source anchors: seed the production
 client's region map, and emit non-secret storefront/country metadata in auth
-login/info JSON. `build_engine.py` records every integration change. Unknown
+login/info JSON. `build_engine.py` and consent_guard.py record every integration change. Unknown
 IDs still use upstream dynamic discovery; neither account permissions nor
 credentials are inferred from the GUI, email address or network location.
 
@@ -58,7 +58,13 @@ their hashes. The GUI does not import Python Unicorn or require its wheel.
 Apple decides whether to issue a trusted-device prompt. Clearing local sessions
 prevents local remembered login, but cannot force Apple's server to request 2FA.
 
-2.8.1 includes the 2.8.0 local Anisette/provisioning authentication changes,
+2.8.2 includes the 2.8.0 local Anisette/provisioning authentication changes,
 modern store operations, dynamic storefront discovery, delisted-app recovery
 and internal parallel download streams. The GUI preserves Anisette state for
 the matching code continuation, not across sign-out or application exits.
+
+## Consent safeguard
+
+Pinned upstream commit: 7631460acbec5f9c45cb36cde95f35e060ea7f91. The GUI will not purchase a license when listing or downloading; the adapter rejects acquisition requests. The compatibility engine returns a manual review error on a terms prompt without sending any agreement or retrying the purchase. Use the official App Store to review the terms and obtain the app yourself. Existing binary integrity, app-private CA and storefront checks remain in place. The upstream archive is a provenance reference only; the GUI must reject it as a bundled engine.
+
+The packaged offline self-test checks the engine version and digest, not a real Apple account, 2FA exchange, acquisition, or download.

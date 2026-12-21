@@ -1,0 +1,63 @@
+name: Windows candidate checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/windows-candidate.yml
+      - .gitattributes
+      - '*.py'
+      - ios_old_app_downloader.spec
+      - requirements.txt
+      - appstore.ico
+      - ipatool/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-candidate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.13'
+      - name: Install pinned build dependencies
+        run: >-
+          python -m pip install --only-binary=:all: -r requirements.txt
+      - name: Run offline adapter and Qt regressions
+        env:
+          LOCALAPPDATA: ${{ runner.temp }}\ios-unit
+        run: python -m unittest test_engine_adapter -v
+      - name: Build and verify pinned engine
+        run: python prepare_engine.py
+      - name: Build candidate without publishing
+        run: python -m PyInstaller --clean --noconfirm ios_old_app_downloader.spec
+      - name: Verify packaged EXE offline in a fresh session
+        shell: python
+        run: |
+          import json, os, subprocess, tempfile
+          from pathlib import Path
+
+          exe, = Path("dist").resolve().glob("iOSAppDownloader_v*.exe")
+          with tempfile.TemporaryDirectory() as home:
+              report = Path(home) / "candidate.json"
+              env = dict(os.environ, LOCALAPPDATA=home)
+              subprocess.run([exe, "--self-test", report], env=env, check=True, timeout=60)
+              result = json.loads(report.read_text(encoding="utf-8"))
+              if result["passed"] is not True or result["automatic_proxy_detection_completed"] is not True:
+                  raise SystemExit("Packaged self-test failed")
+              if exe.stem != "iOSAppDownloader_v" + result["application_version"]:
+                  raise SystemExit("EXE name does not match the running version")
