@@ -387,6 +387,22 @@ class GuiIntegrationTests(unittest.TestCase):
         finally:
             self.gui._AUTH_RESET_PENDING.clear()
 
+    def test_status_probe_waits_for_cancel_cleanup_in_a_reopened_dialog(self):
+        self.gui._AUTH_RESET_PENDING.set()
+        def execute(*args, **kwargs):
+            self.assertFalse(self.gui._AUTH_RESET_PENDING.is_set())
+            return 1, '{"error":"not logged in"}'
+        timer = threading.Timer(0.1, self.gui._AUTH_RESET_PENDING.clear)
+        timer.start()
+        try:
+            with patch.object(self.gui._ENGINE_SESSION, "execute", side_effect=execute) as run:
+                rc, _ = self.gui.run_tool(["auth", "info"], proxy="", timeout=2)
+                self.assertEqual(rc, 1)
+                run.assert_called_once()
+        finally:
+            timer.cancel()
+            self.gui._AUTH_RESET_PENDING.clear()
+
     def test_elapsed_login_status_does_not_invent_percentage(self):
         self.dialog._login_busy = True
         self.dialog._login_phase = "confirming"

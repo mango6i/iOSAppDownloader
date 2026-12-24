@@ -3061,7 +3061,7 @@ def run_tool(args, timeout=120, proxy=None, cancel=None, progress=None):
     # One total deadline includes waiting for another CLI operation and routes.
     acquired = False
     try:
-        while is_login and not has_auth_code and _AUTH_RESET_PENDING.is_set():
+        while _AUTH_RESET_PENDING.is_set():
             if cancel and cancel.is_set():
                 return -4, "login cancelled"
             if time.monotonic() >= deadline:
