@@ -270,6 +270,149 @@ class AdapterTests(unittest.TestCase):
 
 
 class GuiIntegrationTests(unittest.TestCase):
+    def _pump_until(self, predicate, timeout=3):
+        deadline = time.monotonic() + timeout
+        while not predicate() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(predicate())
+
+    def test_busy_login_locks_identity_and_shows_cancellable_progress(self):
+        with patch.object(self.dialog, "_run_tool_async"):
+            self.dialog._run_login("fixture@example.invalid", "fake-password")
+        self.assertTrue(self.dialog.email_edit.isReadOnly())
+        self.assertTrue(self.dialog.pwd_edit.isReadOnly())
+        self.assertFalse(self.dialog.login_progress.isHidden())
+        self.assertFalse(self.dialog.cancel_login_btn.isHidden())
+        self.assertFalse(self.dialog.login_btn.isEnabled())
+
+    def test_twofa_prompt_is_inline_and_cannot_restart_password_login(self):
+        with patch.object(self.gui.MacStyleMessageBox, "exec") as popup:
+            self.dialog._on_login_done(0, '{"message":"2FA code is required"}', False)
+            popup.assert_not_called()
+        self.assertFalse(self.dialog.twofa_row_widget.isHidden())
+        self.assertFalse(self.dialog.login_btn.isEnabled())
+        self.assertTrue(self.dialog.email_edit.isReadOnly())
+        self.assertFalse(self.dialog.twofa_btn.isEnabled())
+        self.dialog.twofa_edit.setText("123 456")
+        self.assertTrue(self.dialog.twofa_btn.isEnabled())
+        self.dialog.twofa_edit.setText("123")
+        self.assertFalse(self.dialog.twofa_btn.isEnabled())
+        with patch.object(self.dialog, "_run_tool_async") as run:
+            self.dialog._do_login()
+            run.assert_not_called()
+
+    def test_code_error_clears_old_code_and_keeps_current_challenge(self):
+        self.dialog._pending_pwd = "fake"
+        self.dialog.twofa_edit.setText("123456")
+        self.dialog._on_login_done(1, '{"error":"connection reset"}', True)
+        self.assertEqual(self.dialog._login_phase, "waiting_code")
+        self.assertEqual(self.dialog.twofa_edit.text(), "")
+        self.assertEqual(self.dialog._pending_pwd, "fake")
+        self.assertFalse(self.dialog.twofa_btn.isEnabled())
+
+    def test_cancel_waiting_code_clears_challenge_and_restores_form(self):
+        self.dialog._pending_email = "fixture@example.invalid"
+        self.dialog._pending_pwd = "fake"
+        self.dialog.pwd_edit.setText("fake")
+        self.dialog._on_login_done(0, '{"message":"2FA code is required"}', False)
+        with patch.object(self.gui, "_clear_runtime_auth", return_value=True) as clean:
+            self.dialog._cancel_login()
+            self._pump_until(lambda: self.dialog._login_phase == "idle")
+            clean.assert_called_once()
+        self.assertEqual(self.dialog._pending_pwd, "")
+        self.assertEqual(self.dialog._pending_email, "")
+        self.assertEqual(self.dialog.pwd_edit.text(), "")
+        self.assertTrue(self.dialog.login_btn.isEnabled())
+        self.assertFalse(self.dialog.email_edit.isReadOnly())
+        self.assertFalse(self.gui._AUTH_RESET_PENDING.is_set())
+
+    def test_cancelled_login_ignores_late_success_and_progress(self):
+        started = threading.Event()
+        def late_success(args, timeout, proxy, cancel, progress):
+            started.set()
+            cancel.wait(2)
+            progress('{"message":"late result"}')
+            return 0, '{"success":true,"email":"fixture@example.invalid"}'
+        with patch.object(self.gui, "run_tool", side_effect=late_success), \
+                patch.object(self.gui, "_clear_runtime_auth", return_value=True), \
+                patch.object(self.dialog, "_begin_login_confirmation") as confirm:
+            self.dialog._run_login("fixture@example.invalid", "fake")
+            self._pump_until(started.is_set)
+            self.dialog._cancel_login()
+            self._pump_until(lambda: self.dialog._login_phase == "idle")
+            confirm.assert_not_called()
+        self.assertNotIn("late result", self.dialog.status_card.text())
+        self.assertFalse(self.dialog._login_busy)
+        self.assertTrue(self.dialog.login_btn.isEnabled())
+
+    def test_cancel_cleanup_failure_blocks_another_password_attempt(self):
+        self.dialog._login_phase = "waiting_code"
+        with patch.object(self.gui, "_clear_runtime_auth", return_value=False):
+            self.dialog._cancel_login()
+            self._pump_until(lambda: self.dialog._login_phase == "cleanup_failed")
+        self.assertFalse(self.dialog.login_btn.isEnabled())
+        self.dialog.email_edit.setText("fixture@example.invalid")
+        self.dialog.pwd_edit.setText("fake")
+        with patch.object(self.dialog, "_run_tool_async") as run:
+            self.dialog._do_login()
+            run.assert_not_called()
+
+    def test_new_login_waits_for_previous_cancel_cleanup(self):
+        self.gui._AUTH_RESET_PENDING.set()
+        def execute(*args, **kwargs):
+            self.assertFalse(self.gui._AUTH_RESET_PENDING.is_set())
+            return 0, '{"message":"2FA code is required"}'
+        timer = threading.Timer(0.1, self.gui._AUTH_RESET_PENDING.clear)
+        timer.start()
+        try:
+            with patch.object(self.gui._ENGINE_SESSION, "execute", side_effect=execute) as run:
+                rc, _ = self.gui.run_tool(["auth", "login", "--email", "fixture@example.invalid", "--password", "fake"],
+                                          proxy="", timeout=2)
+                self.assertEqual(rc, 0)
+                run.assert_called_once()
+        finally:
+            timer.cancel()
+            self.gui._AUTH_RESET_PENDING.clear()
+
+    def test_waiting_for_cleanup_can_be_cancelled_without_starting_engine(self):
+        self.gui._AUTH_RESET_PENDING.set()
+        cancel = threading.Event()
+        cancel.set()
+        try:
+            with patch.object(self.gui._ENGINE_SESSION, "execute") as run:
+                rc, _ = self.gui.run_tool(["auth", "login", "--password", "fake"], proxy="", cancel=cancel)
+                self.assertEqual(rc, -4)
+                run.assert_not_called()
+        finally:
+            self.gui._AUTH_RESET_PENDING.clear()
+
+    def test_elapsed_login_status_does_not_invent_percentage(self):
+        self.dialog._login_busy = True
+        self.dialog._login_phase = "confirming"
+        self.dialog._login_started_at = time.monotonic() - 62
+        self.dialog._sync_auth_controls()
+        self.assertIn("62", self.dialog.login_elapsed.text())
+        self.assertEqual(self.dialog.login_progress.maximum(), 0)
+        self.assertEqual(self.dialog.login_btn.text(), self.gui.tr("confirm_login"))
+
+    def test_language_refresh_keeps_waiting_code_controls_correct(self):
+        self.dialog._login_phase = "waiting_code"
+        self.dialog.twofa_edit.setText("123456")
+        with patch.object(self.gui, "LANGUAGE_MODE", "en"):
+            self.dialog._retranslate_ui()
+            self.assertEqual(self.dialog.cancel_login_btn.text(), "Cancel sign-in")
+        self.assertFalse(self.dialog.login_btn.isEnabled())
+        self.assertTrue(self.dialog.twofa_btn.isEnabled())
+
+    def test_login_field_labels_fit_in_both_languages(self):
+        for language in ("zh", "en"):
+            with patch.object(self.gui, "LANGUAGE_MODE", language):
+                self.dialog._retranslate_ui()
+                for label in self.dialog.findChildren(self.gui.QLabel):
+                    if label.property("formField"):
+                        self.assertGreaterEqual(label.width(), label.fontMetrics().horizontalAdvance(label.text()))
+
     def test_login_and_code_submission_ignored_during_signout(self):
         self.dialog._logout_busy = True
         with patch.object(self.dialog, "_run_tool_async") as run:
@@ -318,7 +461,8 @@ class GuiIntegrationTests(unittest.TestCase):
         window.current_app = {"track_id": 123}
         window.search_results = [{"track_id": 123}]
         old_generation = window._search_generation
-        window.country_combo.setCurrentIndex(window.country_combo.findData("jp"))
+        target = "jp" if window.country_combo.currentData() != "jp" else "cn"
+        window.country_combo.setCurrentIndex(window.country_combo.findData(target))
         self.assertIsNone(window.current_app)
         self.assertFalse(window.search_results)
         window._on_search_data([{"track_id": 999}], old_generation)
@@ -688,6 +832,8 @@ class GuiIntegrationTests(unittest.TestCase):
 
     def tearDown(self):
         self.dialog.reject()
+        self._pump_until(lambda: not any(worker.isRunning() for worker in self.dialog._threads))
+        self.app.processEvents()
         self.dialog.deleteLater()
         self.dialogs.stop()
         self.diagnostics.stop()

@@ -66,7 +66,7 @@ except Exception as _e:
                     "当前缺少 PyQt6 依赖。\n\n"
                     "你运行的是源码文件，请先安装依赖：\npip install PyQt6\n\n"
                     "如果你想要无需安装的版本，请使用打包好的 "
-                    "iOSAppDownloader_v1.0.10.exe。\n\n原始错误：%s" % _e)
+                    "iOSAppDownloader_v1.0.11.exe。\n\n原始错误：%s" % _e)
     sys.exit(1)
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -105,6 +105,7 @@ _LOGIN_CHALLENGE_PROXY = None
 _LOGIN_CHALLENGE_PROXY_LOCK = threading.Lock()
 _ACTIVE_TOOL_WORKERS = set()
 _AUTH_REVISION = 0
+_AUTH_RESET_PENDING = threading.Event()
 _DIAGNOSTIC_LOCK = threading.Lock()
 _DIAGNOSTIC_PATH = os.path.join(
     _LOCAL_DATA_ROOT, "iOSOldAppDownloader", "last_runtime_error.log")
@@ -201,7 +202,7 @@ def _normalize_2fa_code(value):
 # ─────────────────────────────────────────────
 LANGUAGE_MODE = "auto"  # auto: 跟随 Windows 系统语言；zh: 中文；en: English
 STARTUP_REPO_URL = "https://github.com/mango6i/iOSAppDownloader"
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.11"
 
 TRANSLATIONS = {
     "zh": {
@@ -1090,10 +1091,12 @@ def center_window(win):
 
 def make_field_label(text):
     lbl = QLabel(text)
-    lbl.setFixedWidth(FIELD_LABEL_WIDTH)
+    lbl.setProperty("formField", True)
     lbl.setWordWrap(False)
     lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     lbl.setStyleSheet("QLabel{font-size:13px;color:#444;background:transparent;}")
+    lbl.ensurePolished()
+    lbl.setFixedWidth(max(FIELD_LABEL_WIDTH, lbl.fontMetrics().horizontalAdvance(text) + 4))
     return lbl
 
 
@@ -1116,6 +1119,13 @@ class SettingsDialog(QDialog):
         self._pending_pwd = ""
         self._pending_email = ""
         self._login_phase = "idle"
+        self._login_attempt = 0
+        self._cancel_workers = set()
+        self._cancel_cleanup_started = False
+        self._login_started_at = None
+        self._login_clock = QTimer(self)
+        self._login_clock.setInterval(1000)
+        self._login_clock.timeout.connect(self._update_login_elapsed)
         self._i18n_widgets = []
         self._i18n_placeholders = []
         self._language_refreshing = False
@@ -1143,6 +1153,10 @@ class SettingsDialog(QDialog):
         for widget, key in self._i18n_widgets:
             try:
                 widget.setText(tr(key))
+                if widget.property("formField"):
+                    widget.ensurePolished()
+                    widget.setFixedWidth(max(FIELD_LABEL_WIDTH,
+                        widget.fontMetrics().horizontalAdvance(widget.text()) + 4))
             except Exception:
                 pass
         for widget, key in self._i18n_placeholders:
@@ -1169,6 +1183,7 @@ class SettingsDialog(QDialog):
             idx = self.language_combo.findData(current)
             self.language_combo.setCurrentIndex(idx if idx >= 0 else 0)
             self.language_combo.blockSignals(False)
+        self._sync_auth_controls()
 
     def _on_language_changed(self, index):
         global LANGUAGE_MODE
@@ -1186,16 +1201,19 @@ class SettingsDialog(QDialog):
         if self._login_phase == "idle":
             self._refresh_status()
 
-    def _run_tool_async(self, args, callback, timeout=60, proxy=None):
-        w = ToolWorker(args, timeout, proxy=proxy)
+    def _run_tool_async(self, args, callback, timeout=60, proxy=None, cleanup=False):
+        w = AuthCleanupWorker() if cleanup else ToolWorker(args, timeout, proxy=proxy)
         revision = _AUTH_REVISION
+        attempt = self._login_attempt
         if list(args[:2]) == ["auth", "login"]:
-            w.progress.connect(self._on_login_progress)
+            w.progress.connect(lambda line: self._on_login_progress(line)
+                               if attempt == self._login_attempt else None)
         self._threads.append(w)
         _ACTIVE_TOOL_WORKERS.add(w)
 
         def _slot(rc, out):
-            if self._closing or (list(args[:2]) == ["auth", "info"] and revision != _AUTH_REVISION):
+            if (self._closing or attempt != self._login_attempt or
+                    (list(args[:2]) == ["auth", "info"] and revision != _AUTH_REVISION)):
                 return
             try:
                 callback(rc, out)
@@ -1203,6 +1221,9 @@ class SettingsDialog(QDialog):
                 _diagnostic("settings_callback_exception", repr(exc))
                 try:
                     self._login_busy = False
+                    self._login_phase = "idle"
+                    self._pending_pwd = ""
+                    self._sync_auth_controls()
                     self.login_btn.setEnabled(True)
                     self.login_btn.setText(tr("login"))
                     self.status_card.setText(localized(
@@ -1219,6 +1240,9 @@ class SettingsDialog(QDialog):
             if w in self._threads:
                 self._threads.remove(w)
             _ACTIVE_TOOL_WORKERS.discard(w)
+            self._cancel_workers.discard(w)
+            if self._login_phase == "cancelling" and not self._cancel_workers:
+                self._start_cancel_cleanup()
             w.deleteLater()
 
         w.done.connect(_slot)
@@ -1241,6 +1265,90 @@ class SettingsDialog(QDialog):
             self.status_card.setText(localized(
                 "正在连接 Apple…<br>%s<br>关闭设置可取消。",
                 "Connecting to Apple…<br>%s<br>Close settings to cancel.") % _ht(detail[-600:]))
+
+    def _sync_auth_controls(self):
+        waiting = self._login_phase == "waiting_code"
+        busy = self._login_busy or self._logout_busy
+        self.email_edit.setReadOnly(busy or waiting)
+        self.pwd_edit.setReadOnly(busy or waiting)
+        self.login_btn.setEnabled(not busy and not waiting and self._login_phase != "cleanup_failed")
+        self.login_btn.setText(tr("confirm_login") if self._login_phase == "confirming" else
+                               tr("logging_in") if self._login_busy else tr("login"))
+        self.logout_btn.setEnabled(not busy)
+        self.twofa_edit.setReadOnly(busy)
+        self.twofa_btn.setEnabled(waiting and not busy and
+            bool(re.fullmatch(r"[0-9]{6}", _normalize_2fa_code(self.twofa_edit.text()))))
+        self.login_progress.setVisible(self._login_busy)
+        self.cancel_login_btn.setVisible(self._login_busy or waiting)
+        self.cancel_login_btn.setEnabled(self._login_phase != "cancelling")
+        self.cancel_login_btn.setText(localized("取消登录", "Cancel sign-in"))
+        if hasattr(self, "language_combo"):
+            self.language_combo.setEnabled(not busy)
+        if self._login_busy:
+            if self._login_started_at is None:
+                self._login_started_at = time.monotonic()
+            self._login_clock.start()
+        else:
+            self._login_clock.stop()
+        self._update_login_elapsed()
+
+    def _update_login_elapsed(self):
+        if self._closing or not self._login_busy:
+            self.login_elapsed.hide()
+            return
+        elapsed = max(0, int(time.monotonic() - (self._login_started_at or time.monotonic())))
+        phase = {
+            "verifying_password": localized("正在验证账号", "Verifying account"),
+            "verifying_code": localized("正在验证验证码", "Verifying code"),
+            "confirming": localized("正在确认登录状态", "Confirming sign-in"),
+            "cancelling": localized("正在停止并清理本次登录", "Stopping and clearing this sign-in"),
+        }.get(self._login_phase, localized("正在处理", "Working"))
+        self.login_elapsed.setText(localized("%s · 已等待 %d 秒", "%s · %d s elapsed") % (phase, elapsed))
+        self.login_elapsed.show()
+
+    def _cancel_login(self):
+        if self._closing or self._logout_busy or self._login_phase == "cancelling":
+            return
+        if not self._login_busy and self._login_phase != "waiting_code":
+            return
+        self._login_attempt += 1
+        _AUTH_RESET_PENDING.set()
+        self._invalidate_account_status()
+        self._login_phase = "cancelling"
+        self._login_busy = True
+        self._cancel_cleanup_started = False
+        self._pending_pwd = self._pending_email = ""
+        self.pwd_edit.clear()
+        self.twofa_edit.clear()
+        self.twofa_row_widget.hide()
+        _clear_login_challenge_proxy()
+        self._cancel_workers = {worker for worker in self._threads if worker.isRunning()}
+        for worker in list(self._threads):
+            worker.stop()
+        self.status_card.setText(localized("正在取消登录，请稍候…", "Cancelling sign-in. Please wait…"))
+        self._sync_auth_controls()
+        if not self._cancel_workers:
+            self._start_cancel_cleanup()
+
+    def _start_cancel_cleanup(self):
+        if self._cancel_cleanup_started:
+            return
+        self._cancel_cleanup_started = True
+        self._run_tool_async([], self._on_login_cancelled, cleanup=True)
+
+    def _on_login_cancelled(self, rc, out):
+        self._login_busy = False
+        self._login_phase = "idle" if rc == 0 else "cleanup_failed"
+        self._login_started_at = None
+        self.login_btn.setText(tr("login"))
+        self.status_card.setText(localized("已取消登录，可重新填写账号和密码。",
+                                          "Sign-in cancelled. You can enter your account and password again.")
+                                 if rc == 0 else _ht(out))
+        self._sync_auth_controls()
+        if rc != 0:
+            self.login_btn.setEnabled(False)
+        else:
+            self.pwd_edit.setFocus()
 
     def _setup_ui(self):
         root = QVBoxLayout(self)
@@ -1285,6 +1393,18 @@ class SettingsDialog(QDialog):
         self.status_scroll.setMinimumHeight(110)
         self.status_scroll.setMaximumHeight(200)
         root.addWidget(self.status_scroll)
+        self.login_progress = QProgressBar()
+        self.login_progress.setRange(0, 0)
+        self.login_progress.setTextVisible(False)
+        self.login_progress.setFixedHeight(5)
+        self.login_progress.setStyleSheet("QProgressBar{border:none;background:#e3eafa;border-radius:2px;}"
+                                         "QProgressBar::chunk{background:#2589fa;border-radius:2px;}")
+        self.login_progress.hide()
+        root.addWidget(self.login_progress)
+        self.login_elapsed = QLabel()
+        self.login_elapsed.setStyleSheet("QLabel{font-size:12px;color:#666;background:transparent;}")
+        self.login_elapsed.hide()
+        root.addWidget(self.login_elapsed)
 
         row = QHBoxLayout()
         row.setSpacing(8)
@@ -1364,6 +1484,12 @@ class SettingsDialog(QDialog):
             "QPushButton:hover{background:#c9363d;}QPushButton:disabled{background:#e5a2a5;color:#fff;}")
         self.logout_btn.clicked.connect(self._do_logout)
         ops.addWidget(self.logout_btn)
+        self.cancel_login_btn = QPushButton(localized("取消登录", "Cancel sign-in"))
+        self.cancel_login_btn.setStyleSheet("QPushButton{color:#555;background:#eef1f6;border:1px solid #ccd3df;"
+                                           "border-radius:10px;font-size:13px;padding:8px 14px;}")
+        self.cancel_login_btn.clicked.connect(self._cancel_login)
+        self.cancel_login_btn.hide()
+        ops.addWidget(self.cancel_login_btn)
         ops.addStretch()
         root.addLayout(ops)
 
@@ -1480,6 +1606,8 @@ class SettingsDialog(QDialog):
             "QLabel{font-size:11px;color:#777;background:transparent;padding-top:2px;}"
             "QLabel a{color:#777;text-decoration:none;}QLabel a:hover{color:#1677ff;}")
         root.addWidget(signature)
+        self.twofa_edit.textChanged.connect(lambda _text: self._sync_auth_controls())
+        self._sync_auth_controls()
         center_window(self)
 
     def _refresh_status(self):
@@ -1501,6 +1629,8 @@ class SettingsDialog(QDialog):
         if self._downloads_prevent_auth_change():
             return
         if self._login_busy or self._logout_busy or self._closing:
+            return
+        if self._login_phase in ("waiting_code", "cleanup_failed"):
             return
         global APPLE_ID_SAVE
         email = self.email_edit.text().strip()
@@ -1524,6 +1654,11 @@ class SettingsDialog(QDialog):
         if self._login_busy or self._logout_busy or self._closing:
             return
         if not code:
+            self._login_attempt += 1
+            self._login_started_at = time.monotonic()
+            self._pending_pwd = pwd
+            for worker in list(self._threads):
+                worker.stop()
             self._invalidate_account_status()
             # Clear the old local state in run_tool before the password request.
             # Apple, not this client, decides whether a new 2FA challenge follows.
@@ -1538,6 +1673,7 @@ class SettingsDialog(QDialog):
         if not code:
             self.twofa_row_widget.setVisible(False)
         self.status_card.setText(tr("login_code_status") if code else tr("login_start_status"))
+        self._sync_auth_controls()
         args = ["auth", "login", "--email", email, "--password", pwd,
                 "--non-interactive", "--format", "json"]
         if code:
@@ -1554,9 +1690,12 @@ class SettingsDialog(QDialog):
     def _on_login_done(self, rc, out, had_code):
         _diagnostic("login_response", "rc=%s with_2fa=%s output_length=%s" %
                     (rc, bool(had_code), len(out or "")))
-        if self._closing or rc == -4:
+        if self._closing:
             self._login_busy = False
             self._login_phase = "idle"
+            return
+        if rc == -4:
+            self._cancel_login()
             return
         self._login_busy = False
         self.login_btn.setEnabled(True)
@@ -1576,16 +1715,16 @@ class SettingsDialog(QDialog):
                 "Apple 尚未完成验证，请使用设备上最新的 6 位验证码。",
                 "Apple did not complete verification. Use a fresh 6-digit code.")
                 if had_code else tr("twofa_status_html"))
-            MacStyleMessageBox(self, title=tr("need_2fa_title"),
-                               message=localized(
-                                   "Apple 尚未完成这次验证。请使用最新验证码，只提交一次。",
-                                   "Apple did not complete verification. Submit a fresh code once.")
-                               if had_code else tr("need_2fa_message"),
-                               icon_type="info").exec()
+            self._sync_auth_controls()
             return
         # A transport/signature/setup failure is not evidence of a wrong code.
         self._login_phase = "waiting_code" if had_code else "idle"
+        if had_code:
+            self.twofa_edit.clear()
+        else:
+            self._pending_pwd = self._pending_email = ""
         self.twofa_row_widget.setVisible(bool(had_code))
+        self._sync_auth_controls()
         if rc == -1:
             message = tr("component_error_message")
         elif rc == -2:
@@ -1612,6 +1751,7 @@ class SettingsDialog(QDialog):
             "认证已通过<br>正在确认账号登录状态，请稍候。",
             "Code submitted<br>Confirming the actual sign-in status..." if had_code else
             "Authentication accepted<br>Confirming account status..."))
+        self._sync_auth_controls()
         self._run_tool_async(
             ["auth", "info", "--format", "json"],
             lambda info_rc, info_out: self._on_login_verified(
@@ -1625,6 +1765,9 @@ class SettingsDialog(QDialog):
         if self._closing:
             self._login_busy = False
             self._login_phase = "idle"
+            return
+        if rc == -4:
+            self._cancel_login()
             return
         self._login_busy = False
         self.login_btn.setEnabled(True)
@@ -1641,8 +1784,10 @@ class SettingsDialog(QDialog):
             self.pwd_edit.clear()
             self.twofa_edit.clear()
             self._pending_pwd = ""
+            self._pending_email = ""
             _clear_login_challenge_proxy()
             self.twofa_row_widget.setVisible(False)
+            self._sync_auth_controls()
             confirmation = MacStyleMessageBox(self, title=tr("login_success_title"),
                                              message=tr("login_success_message"),
                                              icon_type="success")
@@ -1661,16 +1806,15 @@ class SettingsDialog(QDialog):
             self.status_card.setText(localized(
                 "Apple 仍要求双重认证<br>请在手机上重新生成最新 6 位验证码后再提交。",
                 "Apple still requires two-factor authentication<br>Generate a new 6-digit code on your device before submitting again."))
-            MacStyleMessageBox(
-                self,
-                title=tr("need_2fa_title"),
-                message=localized(
-                    "刚才的验证码没有完成登录会话。请在手机上重新生成一个最新验证码，再提交一次；不要重复点提交或重复使用旧验证码。",
-                    "The previous code did not complete the sign-in session. Generate a new code on your device and submit it once; do not repeatedly submit or reuse the old code."),
-                icon_type="info").exec()
+            self._sync_auth_controls()
             return
         self._login_phase = "waiting_code" if had_code else "idle"
+        if had_code:
+            self.twofa_edit.clear()
+        else:
+            self._pending_pwd = self._pending_email = ""
         self.twofa_row_widget.setVisible(bool(had_code))
+        self._sync_auth_controls()
         message = localized(
             "认证请求已返回，但账号状态确认失败，因此没有判定为登录成功。\n\n%s",
             "The authentication request returned, but the account status could not be confirmed, so sign-in was not marked successful.\n\n%s") % _friendly_auth_error(out)
@@ -1719,6 +1863,7 @@ class SettingsDialog(QDialog):
         self.twofa_btn.setEnabled(False)
         self.twofa_row_widget.setVisible(False)
         self._login_phase = "logging_out"
+        self._sync_auth_controls()
         self.logout_btn.setEnabled(False)
         self.logout_btn.setText(tr("logout_progress"))
         self.login_btn.setEnabled(False)
@@ -1728,6 +1873,7 @@ class SettingsDialog(QDialog):
     def _on_logout_done(self, rc, out):
         self._logout_busy = False
         self._login_phase = "idle"
+        self._sync_auth_controls()
         self.logout_btn.setEnabled(True)
         self.logout_btn.setText(tr("logout"))
         self.login_btn.setEnabled(True)
@@ -1792,7 +1938,9 @@ class SettingsDialog(QDialog):
             QDesktopServices.openUrl(QUrl.fromLocalFile(IPAS_DIR))
 
     def accept(self):
+        self._cancel_login()
         self._closing = True
+        self._login_clock.stop()
         for worker in list(self._threads):
             worker.stop()
         self._pending_pwd = ""
@@ -1801,7 +1949,9 @@ class SettingsDialog(QDialog):
         super().accept()
 
     def reject(self):
+        self._cancel_login()
         self._closing = True
+        self._login_clock.stop()
         for worker in list(self._threads):
             worker.stop()
         self._pending_pwd = ""
@@ -2882,6 +3032,7 @@ def _redact_engine_output(out, secrets=()):
 
 
 def run_tool(args, timeout=120, proxy=None, cancel=None, progress=None):
+    deadline = time.monotonic() + timeout
     if not IPATOOL_PATH or not os.path.exists(IPATOOL_PATH):
         return -1, "ipatool.exe not found"
     try:
@@ -2908,9 +3059,17 @@ def run_tool(args, timeout=120, proxy=None, cancel=None, progress=None):
     if is_login:
         _LAST_LOGIN_ROUTES[:] = []
     # One total deadline includes waiting for another CLI operation and routes.
-    deadline = time.monotonic() + timeout
     acquired = False
     try:
+        while is_login and not has_auth_code and _AUTH_RESET_PENDING.is_set():
+            if cancel and cancel.is_set():
+                return -4, "login cancelled"
+            if time.monotonic() >= deadline:
+                return -2, "timeout waiting for previous sign-in cleanup"
+            if cancel is not None:
+                cancel.wait(0.1)
+            else:
+                time.sleep(0.1)
         while not acquired:
             if cancel and cancel.is_set():
                 return -4, "login cancelled"
@@ -3019,6 +3178,31 @@ class ToolWorker(QThread):
             rc, out = -3, str(exc)
         self.args = []
         self.done.emit(rc, out)
+
+
+class AuthCleanupWorker(QThread):
+    """Clear a cancelled challenge after its CLI has stopped; never block Qt."""
+    done = pyqtSignal(int, str)
+
+    def stop(self):
+        pass  # Cleanup must finish even when its settings dialog is closed.
+
+    def run(self):
+        acquired = False
+        try:
+            acquired = IPATOOL_PROCESS_LOCK.acquire(timeout=10)
+            if not acquired:
+                self.done.emit(-2, localized("登录清理超时，请完全退出软件后重试。",
+                                             "Sign-in cleanup timed out. Fully exit the app and retry."))
+                return
+            cleaned = _clear_runtime_auth()
+        finally:
+            if acquired:
+                IPATOOL_PROCESS_LOCK.release()
+            _AUTH_RESET_PENDING.clear()
+        self.done.emit(0 if cleaned else -3, "" if cleaned else localized(
+            "登录状态未能清理，请完全退出软件后重试。",
+            "Sign-in state could not be cleared. Fully exit the app and retry."))
 
 
 class NetworkDiagWorker(QThread):
